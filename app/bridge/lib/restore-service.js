@@ -2,43 +2,36 @@
 
 const fs = require('fs');
 const path = require('path');
-const { spawn, spawnSync } = require('child_process');
-const { friendlyRestoreError, normalizeRestoreInput } = require('./restore-input');
-
-const QUALITY_LABELS = {
-  medium: '\u6807\u51c6\u97f3\u8d28',
-  higher: '\u9ad8\u97f3\u8d28',
-  highest: '\u6781\u9ad8\u97f3\u8d28',
-  hi_res: 'Hi-Res\u97f3\u8d28',
-  lossless: '\u65e0\u635f\u97f3\u8d28',
-  spatial: '\u7a7a\u95f4\u97f3\u9891',
-};
+const { Worker } = require('node:worker_threads');
+const { spawn } = require('child_process');
+const { decodeCover, friendlyRestoreError, normalizeRestoreInput } = require('./restore-input');
 
 const FORMAT_SETTINGS = {
-  source: { extension: '', codec: '' },
-  m4a: { extension: 'm4a', codec: 'AAC', encoder: 'aac', bitrate: '256k' },
-  mp3: { extension: 'mp3', codec: 'MP3', encoder: 'libmp3lame', bitrate: '320k' },
-  flac: { extension: 'flac', codec: 'FLAC', encoder: 'flac' },
-  wav: { extension: 'wav', codec: 'PCM', encoder: 'pcm_s16le' },
-  ogg: { extension: 'ogg', codec: 'Vorbis', encoder: 'libvorbis', quality: '5' },
+  source: { extension: '' },
+  m4a: { extension: 'm4a', encoder: 'aac', bitrate: '256k' },
+  mp3: { extension: 'mp3', encoder: 'libmp3lame', bitrate: '320k' },
+  flac: { extension: 'flac', encoder: 'flac' },
+  wav: { extension: 'wav', encoder: 'pcm_s16le' },
+  ogg: { extension: 'ogg', encoder: 'libvorbis', quality: '5' },
 };
 
 class RestoreService {
-  constructor({ runtime, events, logger, filesystem = fs, pathModule = path, spawnProcess = spawn, spawnSyncProcess = spawnSync, processExecPath = process.execPath, timeoutMs = 180000 } = {}) {
+  constructor({ runtime, events, logger, filesystem = fs, pathModule = path, spawnProcess = spawn, processExecPath = process.execPath, timeoutMs = 180000 } = {}) {
     this.runtime = runtime;
     this.events = events;
     this.logger = logger || (() => {});
     this.filesystem = filesystem;
     this.path = pathModule;
     this.spawn = spawnProcess;
-    this.spawnSync = spawnSyncProcess;
+    this.activeExports = 0;
+    this.exportQueue = [];
     this.processExecPath = processExecPath;
     this.timeoutMs = timeoutMs;
   }
 
   restore(input, jobId) {
     const normalized = normalizeRestoreInput(input);
-    this.logger('restore-start', { jobId, ...normalized });
+    this.logger('restore-start', { jobId, trackId: normalized.trackId, format: normalized.outputFormat });
     this.events.publish('download-started', input, jobId, {
       status: 'downloading',
       progress: 0,
@@ -130,7 +123,7 @@ class RestoreService {
         this.logger('restore-process-error', { jobId, message: error?.message || String(error) });
         reject(error);
       });
-      child.once('close', code => {
+      child.once('close', async code => {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
@@ -138,14 +131,26 @@ class RestoreService {
         const lines = stdout.trim().split(/\r?\n/).filter(Boolean);
         let result;
         try { result = lines.length ? JSON.parse(lines[lines.length - 1]) : undefined; } catch (_) {}
-        if (code === 0 && result?.ok !== false) {
-          const output = this.finalizeOutput(result?.output || '', normalized, result || {});
+        if (code === 0 && result?.ok && result.output) {
           this.events.publish('download-progress', input, jobId, {
             status: 'downloading',
-            progress: 92,
+            progress: 75,
             phase: '\u5199\u5165\u97f3\u9891\u6807\u7b7e',
             chunkId: result?.chunkId || '',
           });
+          let output;
+          try {
+            output = await this.finalizeOutput(result.output, normalized);
+            result.size = this.filesystem.statSync(output).size;
+          } catch (error) {
+            this.events.publish('download-failed', input, jobId, {
+              status: 'failed', progress: 100, phase: '音频导出失败', error: error.message,
+            });
+            reject(error);
+            return;
+          } finally {
+            try { this.filesystem.unlinkSync(result.output); } catch {}
+          }
           this.events.publish('download-completed', input, jobId, {
             status: 'completed',
             progress: 100,
@@ -162,9 +167,10 @@ class RestoreService {
             validated: result?.validated === true,
             size: result?.size || 0,
           });
-          const lyrics = normalized.lyricsEnabled && normalized.lyricsText
-            ? this.writeLyrics(normalized, output)
-            : '';
+          let lyrics = '';
+          try {
+            if (normalized.lyricsEnabled && normalized.lyricsText) lyrics = this.writeLyrics(normalized, output);
+          } catch (error) { this.logger('lyrics-write-failed', { jobId, error: error.message }); }
           if (lyrics) this.logger('lyrics-written', { jobId, output: lyrics });
           resolve({ ...(result || { ok: true }), output, lyrics });
           return;
@@ -197,74 +203,45 @@ class RestoreService {
     });
   }
 
-  finalizeOutput(output, normalized, result = {}) {
-    if (!output || typeof this.filesystem.existsSync !== 'function' || !this.filesystem.existsSync(output)) return output;
-    const sourceExtension = (this.path.extname(output).toLowerCase() || '.m4a').slice(1);
-    const format = FORMAT_SETTINGS[normalized.outputFormat] || FORMAT_SETTINGS.source;
+  async finalizeOutput(input, normalized) {
+    if (!input || !this.filesystem.existsSync(input)) throw new Error('找不到待导出的音频文件');
+    const { outputDir, title, artist, album, outputFormat, coverData } = normalized;
+    const sourceExtension = this.path.extname(input).toLowerCase().slice(1);
+    const format = FORMAT_SETTINGS[outputFormat];
+    if (!format || !['mp4', 'm4a'].includes(sourceExtension)) throw new Error('不支持的音频格式');
     const extension = format.extension || sourceExtension;
-    const quality = QUALITY_LABELS[normalized.quality] || normalized.quality || '\u672a\u77e5\u97f3\u8d28';
-    const codec = format.codec || cleanCodec(result.codec, sourceExtension);
-    const base = cleanFilePart(normalized.title || 'unknown');
-    const targetBase = `${base}_${cleanFilePart(quality)}_${cleanFilePart(codec || 'Audio')}`;
-    let target = this.path.join(normalized.outputDir, `${targetBase}.${extension}`);
-    let suffix = 2;
-    while (target !== output && this.filesystem.existsSync(target)) {
-      target = this.path.join(normalized.outputDir, `${targetBase} (${suffix}).${extension}`);
-      suffix += 1;
-    }
-    const needsFfmpeg = Boolean(normalized.coverData) || normalized.outputFormat !== 'source';
-    if (needsFfmpeg) {
-      const converted = this.runFfmpeg(output, target, normalized, result, format);
-      if (converted) return target;
-    }
-    if (target !== output) this.filesystem.renameSync(output, target);
-    return target;
-  }
-
-  runFfmpeg(input, target, normalized, result, format) {
-    const runtime = this.runtime();
-    const executable = runtime.ffmpeg || 'ffmpeg';
-    const tempCover = this.writeCoverTemp(normalized);
-    // keep the real extension: ffmpeg infers the muxer from the output name
-    const dot = target.lastIndexOf('.');
-    const temporary = `${target.slice(0, dot)}.qishui-tmp${target.slice(dot)}`;
-    const args = ['-y', '-i', input];
-    if (tempCover) args.push('-i', tempCover);
-    args.push('-map', '0:a:0');
-    if (tempCover) args.push('-map', '1:v:0', '-c:v', 'mjpeg', '-disposition:v:0', 'attached_pic');
-    args.push('-c:a', format.encoder || 'copy');
-    if (format.bitrate) args.push('-b:a', format.bitrate);
-    if (format.quality) args.push('-q:a', format.quality);
-    for (const [key, value] of [['title', normalized.title], ['artist', normalized.artist], ['album', normalized.album]]) {
-      if (value) args.push('-metadata', `${key}=${value}`);
-    }
-    args.push(temporary);
+    const base = cleanFilePart(title);
+    const output = 'audio.' + extension;
+    if (this.activeExports >= 2) await new Promise(resolve => this.exportQueue.push(resolve));
+    else this.activeExports++;
+    let dir;
     try {
-      const result = this.spawnSync(executable, args, { windowsHide: true, encoding: 'utf8' });
-      if (result?.status !== 0 || !this.filesystem.existsSync(temporary)) {
-        this.logger('ffmpeg-finalize-failed', { status: result?.status ?? -1, output: target, message: String(result?.stderr || '').slice(-500) });
-        return false;
+      dir = this.filesystem.mkdtempSync(this.path.join(outputDir, '.qsyy-export-'));
+      const workerData = {
+        ffmpeg: this.runtime().ffmpeg, input: this.path.resolve(input), dir, output, format,
+        metadata: { title, artist, album }, cover: decodeCover(coverData) || Buffer.alloc(0),
+      };
+      await new Promise((resolve, reject) => {
+        const worker = new Worker(require.resolve('./audio-export-worker'), { workerData });
+        worker.once('message', message => message.ok ? resolve() : reject(new Error(message.error)));
+        worker.once('error', reject);
+        worker.once('exit', code => reject(new Error(`转码进程异常退出 (${code})`)));
+      });
+      let target = this.path.join(outputDir, base + '.' + extension);
+      for (let n = 2; this.filesystem.existsSync(target); n++) {
+        target = this.path.join(outputDir, `${base} (${n}).${extension}`);
       }
-      if (this.filesystem.existsSync(input)) this.filesystem.unlinkSync(input);
-      this.filesystem.renameSync(temporary, target);
-      return true;
-    } catch (error) {
-      this.logger('ffmpeg-finalize-error', { output: target, message: error?.message || String(error) });
-      return false;
+      this.filesystem.renameSync(this.path.join(dir, output), target);
+      return target;
     } finally {
-      if (tempCover && this.filesystem.existsSync(tempCover)) this.filesystem.unlinkSync(tempCover);
-      if (this.filesystem.existsSync(temporary)) this.filesystem.unlinkSync(temporary);
+      const next = this.exportQueue.shift();
+      if (next) next();
+      else this.activeExports--;
+      if (dir) {
+        try { this.filesystem.rmSync(dir, { recursive: true, force: true }); }
+        catch (error) { this.logger('export-cleanup-failed', { dir, error: error.message }); }
+      }
     }
-  }
-
-  writeCoverTemp(normalized) {
-    if (!normalized.coverData || typeof this.filesystem.writeFileSync !== 'function') return '';
-    const match = normalized.coverData.match(/^data:image\/([a-z0-9+.-]+);base64,(.+)$/i);
-    if (!match) return '';
-    const extension = match[1].toLowerCase() === 'png' ? 'png' : 'jpg';
-    const target = this.path.join(normalized.outputDir, `.qishui-cover-${Date.now()}.${extension}`);
-    this.filesystem.writeFileSync(target, Buffer.from(match[2], 'base64'));
-    return target;
   }
 
   writeLyrics(normalized, output) {
@@ -280,12 +257,6 @@ class RestoreService {
 
 function cleanFilePart(value) {
   return String(value || 'unknown').replace(/[<>:"/\\|?*\x00-\x1f]/g, '_').slice(0, 120);
-}
-
-function cleanCodec(value, extension) {
-  const codec = String(value || '').replace(/[^a-z0-9.+-]/gi, '').toUpperCase();
-  if (codec) return codec;
-  return extension === 'mp4' ? 'FLAC' : extension.toUpperCase();
 }
 
 module.exports = { RestoreService };

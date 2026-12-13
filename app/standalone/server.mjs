@@ -37,7 +37,7 @@ import { markChorus } from './chorus.mjs';
 
 const require = createRequire(import.meta.url);
 const { RestoreService } = require('../bridge/lib/restore-service.js');
-const { normalizeRestoreInput } = require('../bridge/lib/restore-input.js');
+const { decodeCover, normalizeRestoreInput } = require('../bridge/lib/restore-input.js');
 const { DownloadEventBus } = require('../bridge/lib/events.js');
 const { createLogger } = require('../bridge/lib/logger.js');
 const { createRuntimeResolver } = require('../bridge/lib/runtime.js');
@@ -698,96 +698,50 @@ function findStoredM4a(trackId, setName) {
   return '';
 }
 
-function exportStoredCopy(job, source, input) {
-  Object.assign(job, { status: 'downloading', progress: 40, phase: '导出已缓存音频', error: '' });
-  persistJobs();
-  Promise.resolve().then(async () => {
-    const normalized = normalizeRestoreInput({
-      quality: input.quality || 'highest',
-      outputDir: DOWNLOAD_DIR,
-      trackId: String(job.trackId),
-      title: input.title || '',
-      artist: input.artist || '',
-      album: input.album || '',
-      lyricsEnabled: false,
-      lyricsText: '',
-      outputFormat: input.outputFormat || 'source',
-      coverData: input.coverData || '',
-      audioUrls: [],
-    });
-    const staged = path.join(DOWNLOAD_DIR, `.qsyy-dl-${job.jobId}${path.extname(source) || '.m4a'}`);
-    fs.copyFileSync(source, staged);
-    const output = restoreService.finalizeOutput(staged, normalized, {}) || staged;
-    Object.assign(job, { status: 'completed', progress: 100, phase: '下载完成', output: output || '', error: '' });
+async function runDownload(job, coverData) {
+  const { trackId, set } = job;
+  if (!/^\d+$/.test(trackId)) throw new Error('歌曲 ID 无效');
+  fs.mkdirSync(DOWNLOAD_DIR, { recursive: true });
+  const stored = findStoredM4a(trackId, set);
+  const input = {
+    ...job, outputDir: DOWNLOAD_DIR,
+    coverData: await downloadCover(trackId, set, coverData),
+  };
+  if (stored) {
+    Object.assign(job, { progress: 40, phase: '导出已缓存音频' });
+    const normalized = normalizeRestoreInput(input);
+    const output = await restoreService.finalizeOutput(stored, normalized);
+    Object.assign(job, { status: 'completed', progress: 100, phase: '下载完成', output });
     persistJobs();
-    const lyricsText = await lyricsForDownload(String(job.trackId), input.set || '');
+    const lyricsText = await lyricsForDownload(trackId, set);
     if (lyricsText) {
-      try { restoreService.writeLyrics({ ...normalized, lyricsEnabled: true, lyricsText }, output); } catch (_) {}
+      try { restoreService.writeLyrics({ ...normalized, lyricsEnabled: true, lyricsText }, output); } catch {}
     }
-  }).catch(error => {
-    Object.assign(job, {
-      status: 'failed', progress: 100, phase: '下载失败',
-      error: error?.message || String(error),
-    });
-    persistJobs();
-  });
+    return;
+  }
+  const lyricsText = await lyricsForDownload(trackId, set);
+  const result = await restoreService.restore({ ...input, lyricsEnabled: Boolean(lyricsText), lyricsText }, job.jobId);
+  Object.assign(job, { status: 'completed', progress: 100, phase: '下载完成', output: result.output });
+  persistJobs();
 }
 
-async function startDownload({ trackId, title, artist, album, quality, outputFormat, coverData, set }) {
-  let jobId = '';
-  try {
-    fs.mkdirSync(DOWNLOAD_DIR, { recursive: true });
-    jobId = `app-${Date.now()}-${Math.random().toString(36).slice(2)}`;
-    const job = {
-      jobId, trackId: String(trackId), title: title || '', artist: artist || '', album: album || '',
-      quality: quality || 'highest', outputFormat: outputFormat || 'source',
-      status: 'downloading', progress: 0, phase: '准备恢复缓存', error: '', output: '', startedAt: Date.now(),
-    };
-    downloadJobs.set(jobId, job);
-    const stored = findStoredM4a(String(trackId), set);
-    if (stored) {
-      exportStoredCopy(job, stored, { trackId, title, artist, album, quality, outputFormat, coverData, set });
-      return job;
-    }
-  const lyricsText = await lyricsForDownload(String(trackId), set || '');
-  restoreService.restore({
-    jobId,
-    trackId: String(trackId),
-    quality: quality || 'highest',
-    outputDir: DOWNLOAD_DIR,
-    title: title || 'unknown',
-    artist: artist || '',
-    album: album || '',
-    lyricsEnabled: Boolean(lyricsText),
-    lyricsText,
-    coverData: coverData || storeCoverDataUrl(String(trackId)),
-    outputFormat: outputFormat || 'source',
-    audioUrls: [],
-  }).then(result => {
-    Object.assign(job, { status: 'completed', progress: 100, phase: '下载完成', output: result?.output || '' });
-    persistJobs();
-  }).catch(error => {
-    const waiting = error?.waiting === true;
+function startDownload({ trackId, title, artist, album, quality, outputFormat, coverData, set }) {
+  const job = {
+    jobId: `app-${Date.now()}-${Math.random().toString(36).slice(2)}`,
+    trackId: String(trackId), title: title || '', artist: artist || '', album: album || '',
+    quality: quality || 'highest', outputFormat: outputFormat || 'source', set: typeof set === 'string' ? set : '',
+    status: 'downloading', progress: 0, phase: '获取专辑封面', error: '', output: '', startedAt: Date.now(),
+  };
+  downloadJobs.set(job.jobId, job);
+  persistJobs();
+  runDownload(job, coverData).catch(error => {
     Object.assign(job, {
-      status: waiting ? 'waiting' : 'failed',
-      phase: waiting ? '等待缓存生成' : '下载失败',
-      error: error?.message || String(error),
+      status: error?.waiting ? 'waiting' : 'failed', progress: error?.waiting ? 0 : 100,
+      phase: error?.waiting ? '等待缓存生成' : '下载失败', error: error?.message || String(error),
     });
     persistJobs();
   });
   return job;
-  } catch (error) {
-    // bad input / fs failure: record the failure instead of blowing up the caller
-    logger('download-start-failed', { trackId, message: error?.message || String(error) });
-    const job = {
-      jobId: jobId || `app-${Date.now()}-err`, trackId: String(trackId || ''), title: title || '',
-      artist: artist || '', album: album || '', quality: quality || 'highest',
-      outputFormat: outputFormat || 'source', status: 'failed', progress: 0,
-      phase: '下载失败', error: error?.message || String(error), output: '', startedAt: Date.now(),
-    };
-    if (job.jobId) downloadJobs.set(job.jobId, job);
-    return job;
-  }
 }
 
 // wire event bus into job records by jobId; download activity also flips the
@@ -2173,15 +2127,35 @@ async function ensureEffectConfigFile(dir, trackId) {
   } catch (_) { return null; }
 }
 
-// 下载埋封面的兜底:客户端没传 coverData 时,用任一库里已落盘的 <id>.jpg
-function storeCoverDataUrl(trackId) {
-  if (!/^\d+$/.test(trackId)) return '';
-  for (const name of listStoreDirs()) {
+async function downloadCover(trackId, set, data) {
+  if (decodeCover(data)) return data;
+  const asImage = buf => {
+    if (!buf?.length || buf.length > 6 * 1024 * 1024) return '';
+    const value = 'data:image/jpeg;base64,' + buf.toString('base64');
+    return decodeCover(value) ? value : '';
+  };
+  const dirs = new Set();
+  if (setNameOk(set)) dirs.add(storeDir(set));
+  dirs.add(STORE_DIR);
+  for (const name of listStoreDirs()) dirs.add(storeDir(name));
+  for (const dir of dirs) {
     try {
-      const buf = fs.readFileSync(path.join(storeDir(name), `${trackId}.jpg`));
-      if (buf?.length) return `data:image/jpeg;base64,${buf.toString('base64')}`;
-    } catch (_) {}
+      const image = asImage(await fs.promises.readFile(path.join(dir, trackId + '.jpg')));
+      if (image) return image;
+    } catch {}
   }
+  try {
+    let resolved = await ttnetResolve(trackId);
+    if (!resolved?.cover?.uri && webSession?.cookie) resolved = await resolveOnlineTrack(trackId);
+    const cover = resolved?.cover;
+    if (cover?.uri) {
+      const template = cover.template_prefix ? cover.template_prefix + '-crop-center:600:600.jpg' : 'c5_600x600.jpg';
+      for (const prefix of (cover.urls || []).slice(0, 2)) {
+        const image = asImage(await downloadImage(prefix + cover.uri + '~' + template));
+        if (image) return image;
+      }
+    }
+  } catch {}
   return '';
 }
 
@@ -3891,7 +3865,7 @@ const serverHandler = async (request, response) => {
     }
     if (route === 'POST /api/download') {
       const input = await readBody(request);
-      const job = await startDownload(input);
+      const job = startDownload(input);
       sendJson(response, 200, { ok: true, job });
       return;
     }

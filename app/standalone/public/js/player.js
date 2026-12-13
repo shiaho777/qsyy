@@ -1580,21 +1580,23 @@ function trackStoreName(t) {
   return ctx.startsWith('store:') ? ctx.slice('store:'.length) : '';
 }
 
-async function download(t) {
-  const fmt = state.fmt;
+async function submitDownload(t, outputFormat, quality, set) {
+  const coverData = await fetchCover(t);
+  const { job } = await api('/api/download', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      trackId: t.id, title: t.name, artist: (t.artists || []).join(' / '), album: t.album,
+      quality, outputFormat, coverData, set,
+    }),
+  });
+  if (!job || job.status === 'failed') throw new Error(job?.error || '无法创建下载任务');
+}
+
+async function download(t, retry) {
   toast(`开始下载:${t.name}`);
   try {
-    const coverData = await fetchCover(t);
-    await api('/api/download', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({
-        trackId: t.id, title: t.name,
-        artist: (t.artists || []).join(' / '), album: t.album,
-        quality: state.quality, outputFormat: fmt, coverData,
-        set: trackStoreName(t),
-      }),
-    });
+    await submitDownload(t, retry?.outputFormat || state.fmt, retry?.quality || state.quality, retry?.set ?? trackStoreName(t));
     openDownloads();
   } catch (e) {
     toast(`下载请求失败:${e.message}`, 'err');
@@ -1606,10 +1608,12 @@ async function fetchCover(t) {
   if (!src) return '';
   try {
     const response = await fetch(src);
+    if (!response.ok) return '';
     const blob = await response.blob();
     return await new Promise(resolve => {
       const reader = new FileReader();
       reader.onload = () => resolve(reader.result);
+      reader.onerror = reader.onabort = () => resolve('');
       reader.readAsDataURL(blob);
     });
   } catch (_) { return ''; }
@@ -1636,7 +1640,7 @@ async function pollDownloads() {
   try {
     const data = await api('/api/downloads');
     $('download-list').innerHTML = data.jobs.map(j => `
-      <div class="dl-item ${j.status}" data-track="${esc(j.trackId)}" data-title="${esc(j.title)}" data-artist="${esc(String(j.artist || ''))}" data-album="${esc(String(j.album || ''))}">
+      <div class="dl-item ${j.status}" data-job="${esc(j.jobId)}">
         <div class="dl-row1"><span class="dl-name">${esc(j.title)}</span>
         <span class="dl-state">${j.status === 'completed' ? '完成 ✓' : j.status === 'failed' ? '失败' : j.status === 'waiting' ? '等待缓存' : j.progress + '%'}</span></div>
         <div class="dl-bar"><i style="width:${j.status === 'completed' ? 100 : j.progress}%"></i></div>
@@ -1647,8 +1651,12 @@ async function pollDownloads() {
       : '<div class="empty" style="padding:30px 0">还没有下载任务</div>');
     document.querySelectorAll('.dl-retry').forEach(el => {
       el.onclick = async () => {
-        const item = el.closest('.dl-item');
-        await download({ id: item.dataset.track, name: item.dataset.title, artists: item.dataset.artist ? [item.dataset.artist] : [], album: item.dataset.album, cover: null });
+        const job = data.jobs.find(j => j.jobId === el.closest('.dl-item').dataset.job);
+        if (!job) return;
+        const track = state.current?.tracks?.find(t => t.id === job.trackId) || state.queue.find(t => t.id === job.trackId);
+        await download(track || {
+          id: job.trackId, name: job.title, artists: [job.artist], album: job.album,
+        }, job);
       };
     });
     const openBtn = document.querySelector('.dl-open-folder');
@@ -1679,6 +1687,7 @@ if ($('download-all')) $('download-all').onclick = async () => {
   const list = visibleTracks().filter(t => state.cacheStatus.get(t.id)?.ready);
   if (!list.length) { toast('当前列表还没有已缓存的歌(先在汽水里播放过才行)', 'err'); return; }
   state.batchActive = true;
+  const quality = state.quality;
   const fmt = state.fmt;
   toast(`批量下载 ${list.length} 首(${fmt === 'source' ? '源文件' : fmt.toUpperCase()})`, 'ok');
   openDownloads();
@@ -1687,18 +1696,14 @@ if ($('download-all')) $('download-all').onclick = async () => {
     while (list.length) {
       const t = list.shift();
       try {
-        const coverData = await fetchCover(t);
-        await api('/api/download', {
-          method: 'POST', headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ trackId: t.id, title: t.name, artist: (t.artists || []).join(' / '), album: t.album, quality: state.quality, outputFormat: fmt, coverData, set: trackStoreName(t) }),
-        });
+        await submitDownload(t, fmt, quality, trackStoreName(t));
       } catch (_) { failed += 1; }
       done += 1;
     }
   };
   await Promise.all([worker(), worker()]);
   state.batchActive = false;
-  toast(`批量下载完成:${done - failed} 成功${failed ? `,${failed} 失败` : ''}`, failed ? 'err' : 'ok');
+  toast(`已提交 ${done - failed} 个任务${failed ? `，${failed} 个提交失败` : ''}，请在下载列表查看结果`, failed ? 'err' : 'ok');
 };
 
 // ------------------------------------------------------------------ search / toolbar / keyboard

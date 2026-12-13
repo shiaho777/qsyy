@@ -10,6 +10,7 @@ qsyy 自身许可见 [LICENSE](LICENSE)（GPL-3.0 + 非商业附加条款）。
 
 | 组件 | 版本 | 许可证 | 用途 |
 |---|---|---|---|
+| [@ffmpeg/core](https://github.com/ffmpegwasm/ffmpeg.wasm) | 0.12.10 | GPL-2.0-or-later | 内置单线程 WebAssembly 转码器，写入并校验专辑封面 |
 | [lmdb](https://github.com/kriszyp/lmdb-js) | ^3.5.6 | MIT | 客户端缓存索引（entries.db）只读扫描，仅在 fork 子进程加载 |
 | msgpackr（lmdb 传递依赖） | 2.x | MIT | 缓存条目解码 |
 | ordered-binary（lmdb 传递依赖） | 1.x | MIT | LMDB 键序 |
