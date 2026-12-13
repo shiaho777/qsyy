@@ -53,23 +53,40 @@ for (const [format, codec] of Object.entries({
   source: 'aac', m4a: 'aac', mp3: 'mp3', flac: 'flac', wav: 'pcm_s16le', ogg: 'vorbis',
 })) {
   test(`${format} has the requested codec, metadata and embedded cover without system FFmpeg`, async () => {
-    const file = await service.finalizeOutput(input, options(format));
-    assert.equal(path.extname(file), format === 'source' ? '.m4a' : '.' + format);
+    const title = format === 'source' ? '原曲' : '歌曲';
+    const file = await service.finalizeOutput(input, options(format, { title }));
+    assert.equal(path.basename(file), title + (format === 'source' ? '.m4a' : '.' + format));
     const { streams: [audio, picture], format: container } = probe(file);
     assert.equal(audio.codec_name, codec);
     assert.equal(picture.codec_name, 'png');
     assert.equal(picture.disposition.attached_pic, 1);
     const tags = container.tags || audio.tags;
-    assert.equal(tags.title, '歌曲');
+    assert.equal(tags.title, title);
     assert.equal(tags.artist, '歌手');
     assert.equal(tags.album, '专辑');
     assert.deepEqual(fs.readFileSync(input), Buffer.from(core.FS.readFile('input.m4a')));
   });
 }
 
-test('concurrent same-name downloads use distinct files and can reuse embedded artwork', async () => {
-  const files = await Promise.all(Array.from({ length: 3 }, () => service.finalizeOutput(input, options('mp3'))));
-  assert.equal(new Set(files).size, 3);
+test('same-title downloads add a number only on collision and preserve the original', async () => {
+  const download = quality => service.finalizeOutput(input, options('mp3', { title: 'Payphone', quality }));
+  const first = await download('lossless');
+  assert.equal(path.basename(first), 'Payphone.mp3');
+  const original = fs.readFileSync(first);
+  const files = await Promise.all(['highest', 'higher', 'medium'].map(download));
+  assert.deepEqual(files.map(file => path.basename(file)).sort(), [
+    'Payphone (2).mp3', 'Payphone (3).mp3', 'Payphone (4).mp3',
+  ]);
+  assert.deepEqual(fs.readFileSync(first), original);
+});
+
+test('title punctuation is preserved except for invalid filename characters', async () => {
+  const file = await service.finalizeOutput(input, options('mp3', { title: 'A/B: Live (MP3)' }));
+  assert.equal(path.basename(file), 'A_B_ Live (MP3).mp3');
+  assert.equal(probe(file).format.tags.title, 'A/B: Live (MP3)');
+});
+
+test('source export can reuse embedded artwork', async () => {
   const tagged = await service.finalizeOutput(input, options('source'));
   const output = await service.finalizeOutput(tagged, options('mp3', { coverData: '' }));
   assert.equal(probe(output).streams[1].disposition.attached_pic, 1);

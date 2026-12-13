@@ -6,22 +6,13 @@ const { Worker } = require('node:worker_threads');
 const { spawn } = require('child_process');
 const { decodeCover, friendlyRestoreError, normalizeRestoreInput } = require('./restore-input');
 
-const QUALITY_LABELS = {
-  medium: '\u6807\u51c6\u97f3\u8d28',
-  higher: '\u9ad8\u97f3\u8d28',
-  highest: '\u6781\u9ad8\u97f3\u8d28',
-  hi_res: 'Hi-Res\u97f3\u8d28',
-  lossless: '\u65e0\u635f\u97f3\u8d28',
-  spatial: '\u7a7a\u95f4\u97f3\u9891',
-};
-
 const FORMAT_SETTINGS = {
-  source: { extension: '', codec: '' },
-  m4a: { extension: 'm4a', codec: 'AAC', encoder: 'aac', bitrate: '256k' },
-  mp3: { extension: 'mp3', codec: 'MP3', encoder: 'libmp3lame', bitrate: '320k' },
-  flac: { extension: 'flac', codec: 'FLAC', encoder: 'flac' },
-  wav: { extension: 'wav', codec: 'PCM', encoder: 'pcm_s16le' },
-  ogg: { extension: 'ogg', codec: 'Vorbis', encoder: 'libvorbis', quality: '5' },
+  source: { extension: '' },
+  m4a: { extension: 'm4a', encoder: 'aac', bitrate: '256k' },
+  mp3: { extension: 'mp3', encoder: 'libmp3lame', bitrate: '320k' },
+  flac: { extension: 'flac', encoder: 'flac' },
+  wav: { extension: 'wav', encoder: 'pcm_s16le' },
+  ogg: { extension: 'ogg', encoder: 'libvorbis', quality: '5' },
 };
 
 class RestoreService {
@@ -219,9 +210,7 @@ class RestoreService {
     const format = FORMAT_SETTINGS[outputFormat];
     if (!format || !['mp4', 'm4a'].includes(sourceExtension)) throw new Error('不支持的音频格式');
     const extension = format.extension || sourceExtension;
-    const quality = QUALITY_LABELS[normalized.quality] || normalized.quality || '未知音质';
-    const codec = format.codec || sourceExtension.toUpperCase();
-    const base = [title, quality, codec].map(cleanFilePart).join('_');
+    const base = cleanFilePart(title);
     const output = 'audio.' + extension;
     if (this.activeExports >= 2) await new Promise(resolve => this.exportQueue.push(resolve));
     else this.activeExports++;
