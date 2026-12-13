@@ -14,7 +14,21 @@ function normalizeCacheQuality(value) {
 
 function normalizeOutputFormat(value) {
   const key = String(value || '').trim().toLowerCase();
-  return ['source', 'm4a', 'mp3', 'flac', 'wav', 'ogg'].includes(key) ? key : 'source';
+  if (!key) return 'source';
+  if (!['source', 'm4a', 'mp3', 'flac', 'wav', 'ogg'].includes(key)) throw new Error('不支持的音频格式');
+  return key;
+}
+
+function decodeCover(data) {
+  if (typeof data !== 'string' || data.length > 8 * 1024 * 1024) return null;
+  const match = /^data:image\/[a-z0-9.+-]+;base64,([a-z0-9+/]+={0,2})$/i.exec(data);
+  if (!match) return null;
+  const image = Buffer.from(match[1], 'base64');
+  if (image.length < 12) return null;
+  if (image.readUInt16BE(0) === 0xffd8 && image.readUInt16BE(image.length - 2) === 0xffd9) return image;
+  if (image.readUInt32BE(0) === 0x89504e47 && image.toString('ascii', 12, 16) === 'IHDR') return image;
+  if (image.toString('ascii', 0, 4) === 'RIFF' && image.toString('ascii', 8, 12) === 'WEBP') return image;
+  return null;
 }
 
 function normalizeMetadataText(value) {
@@ -87,6 +101,7 @@ function friendlyRestoreError(message, quality = '') {
 }
 
 module.exports = {
+  decodeCover,
   friendlyRestoreError,
   normalizeCacheQuality,
   normalizeOutputFormat,

@@ -13,6 +13,7 @@
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const { randomUUID } = require('node:crypto');
 const { spawn } = require('child_process');
 const { decodeSpadeA, decryptMp4 } = require('./lib/cenc');
 
@@ -424,7 +425,7 @@ async function main() {
     const best = result?.candidates?.[0];
     if (best) {
       const extension = /M4A|NDSH/i.test(best.brand || '') ? 'm4a' : 'mp4';
-      const target = path.join(outputDir, `.qsyy-restore-${best.chunkId}.${extension}`);
+      const target = path.join(outputDir, `.qsyy-restore-${randomUUID()}.${extension}`);
       const source = path.join(cacheDir, `${best.chunkId}.bin`);
       if (best.encryption?.encrypted && best.encryption.method === 'cenc-aes-ctr') {
         decryptMp4(source, target, Buffer.from(decodeSpadeA(best.encryption.spade), 'hex'));
