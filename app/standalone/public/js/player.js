@@ -497,8 +497,15 @@ function startCurrent(autoplay = true) {
   ls.set('lastTrack', { playlistId: state.current?.id, trackId: t.id, position: 0, context: state.queueContext || 'playlist' });
   nowPlayingLyricsTrack = '';
   pushNowPlaying(true);
-  // 库限定流(?set=):本地 m4a 直取,免登录免在线解析
-  audio.src = t.storeSrc || `/api/stream/${t.id}`;
+  // 库限定流(?set=):本地 m4a 直取,免登录免在线解析。
+  // 竞态守卫:boot 的 restoreQueue→startCurrent(false) 与用户点卡(或恢复流程自身)
+  // 异步交错,同曲目重复赋 audio.src 会重新 load,把已经在播的流打断(表现为点卡
+  // 后 audio 归零回 paused)。同曲目且仍在播/缓冲时,跳过 src 重赋只同步 UI。
+  const wantSrc = t.storeSrc || `/api/stream/${t.id}`;
+  const alreadyOnIt = audio.src.endsWith(wantSrc) || audio.src === new URL(wantSrc, location.href).href;
+  if (!alreadyOnIt || (audio.paused && !autoplay && audio.readyState === 0)) {
+    audio.src = wantSrc;
+  }
   updateHeroPlayback();
   if (autoplay) {
     audio.play().catch(async err => {
