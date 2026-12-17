@@ -417,9 +417,9 @@ async function pumpCacheQueue() {
 function setQueue(list, index, context) {
   state.queue = list;
   state.queueIndex = index;
-  // 播放来源上下文('playlist' | 'store:<名>'):行高亮只作用于同上下文,
+  // 播放来源上下文('playlist' | 'store:<名>' | 'recommend'):行高亮只作用于同上下文,
   // 否则库里播的歌会让歌单里同 id 的行也"亮着",看起来两处同时在播
-  state.queueContext = context || (state.storeView ? `store:${state.storeView.name}` : 'playlist');
+  state.queueContext = context || (state.mainMode === 'recommend' ? 'recommend' : state.storeView ? `store:${state.storeView.name}` : 'playlist');
   persistQueue();
   startCurrent(true);
 }
@@ -465,6 +465,15 @@ function restoreQueue() {
     state.queue = queue;
     state.queueIndex = Math.min(Math.max(0, saved.index), queue.length - 1);
     state.queueContext = saved.context;
+    return true;
+  }
+  if (saved.context === 'recommend') {
+    const byId = new Map(state.feed.map(t => [t.id, t]));
+    const queue = saved.ids.map(id => byId.get(String(id))).filter(Boolean);
+    if (!queue.length) return false;
+    state.queue = queue;
+    state.queueIndex = Math.min(Math.max(0, saved.index), queue.length - 1);
+    state.queueContext = 'recommend';
     return true;
   }
   if (saved.playlistId !== state.current?.id) return false;
@@ -563,6 +572,14 @@ function playNextIndex(step) {
   let next = state.queueIndex + step;
   if (next >= state.queue.length) {
     if (state.repeat === 'all') next = 0;
+    else if (state.queueContext === 'recommend') {
+      // 官方推荐流是无限流：播到末尾自动换一批续播，不在这里停住。
+      loadFeed(true).then(() => {
+        if (!state.feed.length) return;
+        setQueue(state.feed.slice(), 0, 'recommend');
+      });
+      return;
+    }
     else { audio.pause(); return; }
   }
   if (next < 0) next = 0;
@@ -1786,7 +1803,7 @@ if ($('sort-select')) {
   let dragOverEl = null;
   tracksEl.addEventListener('dragstart', e => {
     const row = e.target.closest('.track');
-    if (!row || state.filtered) { e.preventDefault(); return; }
+    if (!row || state.filtered || state.mainMode === 'recommend') { e.preventDefault(); return; }
     dragId = row.dataset.id;
     e.dataTransfer.effectAllowed = 'move';
     try { e.dataTransfer.setData('text/plain', dragId); } catch (_) {}
@@ -1799,7 +1816,7 @@ if ($('sort-select')) {
     dragOverEl = null;
   });
   tracksEl.addEventListener('dragover', e => {
-    if (!dragId || state.filtered) return;
+    if (!dragId || state.filtered || state.mainMode === 'recommend') return;
     e.preventDefault();
     e.dataTransfer.dropEffect = 'move';
     const row = e.target.closest('.track');
@@ -1810,7 +1827,7 @@ if ($('sort-select')) {
     row.classList.add(e.clientY < rect.top + rect.height / 2 ? 'drop-above' : 'drop-below');
   });
   tracksEl.addEventListener('drop', e => {
-    if (!dragId || state.filtered) return;
+    if (!dragId || state.filtered || state.mainMode === 'recommend') return;
     e.preventDefault();
     const row = e.target.closest('.track');
     if (!row || row.dataset.id === dragId) return;
@@ -1833,7 +1850,7 @@ if ($('sort-select')) {
 })();
 
 const sentinelObserver = new IntersectionObserver(entries => {
-  if (entries.some(en => en.isIntersecting) && !state.filtered) loadMore();
+  if (entries.some(en => en.isIntersecting) && !state.filtered && state.mainMode !== 'recommend') loadMore();
 }, { rootMargin: '500px' });
 sentinelObserver.observe($('sentinel'));
 
@@ -1847,4 +1864,3 @@ function updateFootHint() {
   const mode = state.onlineAvailable ? '未缓存直接在线播放' : '未缓存需在汽水播放或扫码解锁';
   meta.title = footCacheText ? `${mode} · ${footCacheText}` : mode;
 }
-

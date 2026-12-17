@@ -916,8 +916,11 @@ function downloadImage(url, maxBytes = 3 * 1024 * 1024) {
 // own signed network stack (mssdk), using the client's session. Crashes are
 // contained (native CHECK failures kill only the helper; we respawn on demand).
 let ttnetChild = null;
-const ttnetWaiters = [];
+// resolve 与 feed 共用一个 helper 子进程，响应按 cmd 回投；按 cmd 分队列，
+// 避免两类请求错配 waiter（helper 侧 pending 计数本身支持并发）。
+const ttnetWaiters = { resolve: [], feed: [] };
 const ttnetCache = new Map(); // trackId → { result, at }
+const feedCache = new Map();  // feedType|feedMode → { result, at }
 
 function ttnetHealthy() {
   return ttnetChild && !ttnetChild.killed && ttnetChild.exitCode === null;
@@ -955,8 +958,8 @@ function spawnTtnetHelper() {
       try {
         const msg = JSON.parse(line);
         if (msg.cmd === 'hello') child.__ready = Boolean(msg.ok);
-        if (msg.cmd === 'resolve') {
-          const waiter = ttnetWaiters.shift();
+        if (msg.cmd === 'resolve' || msg.cmd === 'feed') {
+          const waiter = ttnetWaiters[msg.cmd].shift();
           if (waiter) waiter(msg);
         }
       } catch (_) {}
@@ -980,9 +983,11 @@ function spawnTtnetHelper() {
 // Reject every pending waiter (their promise resolves null → caller falls
 // back to the web-session path or reports unavailable).
 function failAllTtnetWaiters(reason) {
-  while (ttnetWaiters.length) {
-    const waiter = ttnetWaiters.shift();
-    try { waiter({ ok: false, error: reason }); } catch (_) {}
+  for (const queue of Object.values(ttnetWaiters)) {
+    while (queue.length) {
+      const waiter = queue.shift();
+      try { waiter({ ok: false, error: reason }); } catch (_) {}
+    }
   }
 }
 
@@ -1029,22 +1034,23 @@ async function ttnetResolve(trackId, opts = {}) {
     if (!child) return null;
     for (let i = 0; i < 40 && !child.__ready; i += 1) await new Promise(r => setTimeout(r, 100));
     if (!child.__ready) return null;
+    const queue = ttnetWaiters.resolve;
     const result = await new Promise(resolve => {
       const waiter = msg => { clearTimeout(timer); resolve(msg); };
       const timer = setTimeout(() => {
-        const idx = ttnetWaiters.indexOf(waiter);
-        if (idx >= 0) ttnetWaiters.splice(idx, 1);
+        const idx = queue.indexOf(waiter);
+        if (idx >= 0) queue.splice(idx, 1);
         console.error('[ttnet] resolve timeout', trackId, 'ready=', Boolean(child.__ready));
         resolve(null);
       }, 20000);
-      ttnetWaiters.push(waiter);
+      queue.push(waiter);
       try {
         child.stdin.write(JSON.stringify({ cmd: 'resolve', trackId: String(trackId) }) + '\n');
       } catch (error) {
         // EPIPE: the helper died between the health check and the write
         clearTimeout(timer);
-        const idx = ttnetWaiters.indexOf(waiter);
-        if (idx >= 0) ttnetWaiters.splice(idx, 1);
+        const idx = queue.indexOf(waiter);
+        if (idx >= 0) queue.splice(idx, 1);
         resolve(null);
       }
     });
@@ -1060,6 +1066,46 @@ async function ttnetResolve(trackId, opts = {}) {
         if (built) writeLyricsCache(trackId, built);
       } catch (_) {}
     }
+    return settled;
+  } finally {
+    releaseTtnetTurn();
+  }
+}
+
+// 首页推荐流：走 helper 的签名网络栈，5 分钟缓存，失败回退彩色占位由前端处理。
+async function ttnetFeed(feedType = 1, opts = {}) {
+  const feedMode = String(opts.feedMode || '').slice(0, 64);
+  const cacheKey = `${feedType}|${feedMode}`;
+  const cached = feedCache.get(cacheKey);
+  if (!opts.fresh && cached && Date.now() - cached.at < 5 * 60 * 1000) return cached.result;
+  await acquireTtnetTurn();
+  try {
+    let child = ttnetChild;
+    if (!ttnetHealthy()) child = spawnTtnetHelper();
+    if (!child) return null;
+    for (let i = 0; i < 40 && !child.__ready; i += 1) await new Promise(r => setTimeout(r, 100));
+    if (!child.__ready) return null;
+    const queue = ttnetWaiters.feed;
+    const result = await new Promise(resolve => {
+      const waiter = msg => { clearTimeout(timer); resolve(msg); };
+      const timer = setTimeout(() => {
+        const idx = queue.indexOf(waiter);
+        if (idx >= 0) queue.splice(idx, 1);
+        console.error('[ttnet] feed timeout', feedType, 'ready=', Boolean(child.__ready));
+        resolve(null);
+      }, 20000);
+      queue.push(waiter);
+      try {
+        child.stdin.write(JSON.stringify({ cmd: 'feed', feedType, count: 30, feedMode }) + '\n');
+      } catch (error) {
+        clearTimeout(timer);
+        const idx = queue.indexOf(waiter);
+        if (idx >= 0) queue.splice(idx, 1);
+        resolve(null);
+      }
+    });
+    const settled = result || { ok: false, error: 'no-response' };
+    if (settled.ok) feedCache.set(cacheKey, { result: settled, at: Date.now() });
     return settled;
   } finally {
     releaseTtnetTurn();
@@ -2713,6 +2759,33 @@ const serverHandler = async (request, response) => {
     if (route === 'GET /api/me') {
       const result = await upstream('/luna/pc/me', '', 'GET', null, 30000);
       sendJson(response, 200, result.json);
+      return;
+    }
+    if (route === 'GET /api/feed') {
+      const ft = Math.max(1, Math.min(20, Number(url.searchParams.get('feedType')) || 1));
+      const feedMode = String(url.searchParams.get('mode') || '').replace(/[^a-z0-9_]/gi, '').slice(0, 64);
+      const result = await ttnetFeed(ft, { fresh: url.searchParams.has('fresh'), feedMode });
+      if (!result?.ok) { sendJson(response, 502, { error: result?.error || 'feed unavailable', items: [] }); return; }
+      sendJson(response, 200, result);
+      return;
+    }
+    if (route === 'GET /api/feed-modes') {
+      // 场景模式目录：来自 luna/pc/feed/mode（GET 匿名可访问，无签名要求）
+      const result = await upstream('/luna/pc/feed/mode', '', 'GET', null, 21600000);
+      const json = result?.json || {};
+      const modes = [];
+      for (const block of json.feed_mode_block || []) {
+        for (const m of block.feed_mode || []) {
+          const ent = m?.entity?.feed_scene_mode;
+          if (!ent?.sub_queue_type) continue;
+          const urls = m?.url_info?.urls || [];
+          // 模板必须带处理指令才被 CDN 接受(裸 ~tplv-xxx 返回 400),且要保 PNG
+          // 透明底: -crop-center:300:300.jpg 会转 JPEG 白底盖掉图标,-image.png 原样输出。
+          const prefix = m?.url_info?.template_prefix ? `~${m.url_info.template_prefix}-image.png` : '';
+          modes.push({ id: ent.scene_mode_id, queue: ent.sub_queue_type, name: m.text || '', icon: urls[0] ? `${urls[0]}${m.url_info.uri || ''}${prefix}` : null });
+        }
+      }
+      sendJson(response, 200, { ok: true, modes });
       return;
     }
     if (route === 'GET /api/playlists') {

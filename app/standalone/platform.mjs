@@ -89,7 +89,41 @@ export const CLIENT_ROOTS = (() => {
       process.env.PROGRAMFILES && path.join(process.env.PROGRAMFILES, 'qishui'),
       process.env['PROGRAMFILES(X86)'] && path.join(process.env['PROGRAMFILES(X86)'], 'qishui'),
     ].filter(Boolean);
-    return { app: candidates.find(p => fs.existsSync(p)) || candidates[0] || '', name: '汽水音乐' };
+    // 非标准安装盘（例如 D:\汽水音乐\Soda Music）：扫描各盘符根目录。
+    // 用 fs 直接扫描，避开 registry 查询在某些会话里返回空的坑。
+    if (process.platform === 'win32') {
+      const names = ['汽水音乐', 'soda music', 'sodamusic', 'qishui'];
+      for (let c = 65; c <= 90; c += 1) {
+        const drive = String.fromCharCode(c) + ':';
+        if (!fs.existsSync(drive + '\\')) continue;
+        try {
+          for (const entry of fs.readdirSync(drive + '\\')) {
+            if (!names.some(n => n.toLowerCase() === entry.toLowerCase())) continue;
+            const base = path.join(drive + '\\', entry);
+            candidates.unshift(base);
+            for (const sub of fs.readdirSync(base)) {
+              if (names.some(n => n.toLowerCase() === sub.toLowerCase())) {
+                candidates.unshift(path.join(base, sub));
+              }
+            }
+          }
+        } catch (_) {}
+      }
+    }
+    // 版本子目录（安装根下形如 3.9.0/）里的资源才是 helper 要找的原生库所在处：
+    // 有它则直接用它，否则退回安装根。
+    const resolved = candidates.find(p => fs.existsSync(p)) || '';
+    if (resolved) {
+      let versioned = '';
+      try {
+        versioned = fs.readdirSync(resolved, { withFileTypes: true })
+          .filter(d => d.isDirectory() && /^\d+\.\d+\.\d+$/.test(d.name))
+          .map(d => path.join(resolved, d.name))
+          .sort((a, b) => b.localeCompare(a, undefined, { numeric: true }))[0] || '';
+      } catch (_) {}
+      if (versioned && fs.existsSync(path.join(versioned, 'resources'))) return { app: versioned, name: '汽水音乐' };
+    }
+    return { app: resolved, name: '汽水音乐' };
   }
   // Linux: AppImage extracts vary, but the deb/rpm layout is standard.
   const candidates = ['/opt/qishui', '/opt/汽水音乐', '/usr/lib/qishui'];
@@ -106,9 +140,22 @@ export const NATIVE_LIBS = (() => {
     };
   }
   if (PLATFORM === 'win32') {
+    const unpacked = path.join(CLIENT_ROOTS.app, 'resources', 'app.asar.unpacked');
+    // 新版客户端（3.9.x）把 metasec 与 cronet 直接放在 app.asar.unpacked 根下，
+    // 老版是 mssdk/mssdk.dll + ttnet/libsscronet.dll。按实际存在情况挑选。
+    const pick = (...xs) => xs.find(p => p && fs.existsSync(p)) || xs[0];
     return {
-      metasec: path.join(CLIENT_ROOTS.app, 'resources', 'app.asar.unpacked', 'mssdk', 'mssdk.dll'),
-      cronet: path.join(CLIENT_ROOTS.app, 'resources', 'app.asar.unpacked', 'ttnet', 'libsscronet.dll'),
+      metasec: pick(
+        path.join(unpacked, 'metasecml.dll'),
+        path.join(CLIENT_ROOTS.app, 'mssdk', 'metasecml.dll'),
+        path.join(unpacked, 'mssdk', 'mssdk.dll'),
+        path.join(unpacked, 'mssdk', 'metasecml.dll'),
+      ),
+      cronet: pick(
+        path.join(CLIENT_ROOTS.app, 'sscronet.dll'),
+        path.join(unpacked, 'sscronet.dll'),
+        path.join(unpacked, 'ttnet', 'libsscronet.dll'),
+      ),
     };
   }
   return {
