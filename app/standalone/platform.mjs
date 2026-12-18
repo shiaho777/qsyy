@@ -200,7 +200,10 @@ export const CLIENT_DATA = (() => {
     const roaming = process.env.APPDATA || path.join(HOME, 'AppData', 'Roaming');
     const candidates = [path.join(roaming, 'SodaMusic'), path.join(roaming, 'qishui')];
     const base = candidates.find(p => fs.existsSync(p)) || candidates[0];
-    return { data: base, cache: base, cookies: path.join(base, 'Cookies'), cookiesKind: 'sqlite-plain' };
+    // Electron >= 版本把 Cookies 挪进 Network/ 子目录；两个位置都认。
+    const cookieCandidates = [path.join(base, 'Network', 'Cookies'), path.join(base, 'Cookies')];
+    const cookies = cookieCandidates.find(p => fs.existsSync(p)) || cookieCandidates[1];
+    return { data: base, cache: base, cookies, cookiesKind: 'sqlite-plain' };
   }
   const base = process.env.XDG_CONFIG_HOME
     ? path.join(process.env.XDG_CONFIG_HOME, 'SodaMusic')

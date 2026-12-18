@@ -723,7 +723,7 @@ if ($('p-vol-icon')) $('p-vol-icon').onclick = () => {
   setVolIcon();
 };
 
-if ($('p-play')) $('p-play').onclick = () => { ensureGraph(); if (!audio.src) { const v = visibleTracks(); if (v.length) setQueue(v.slice(), 0); return; } audio.paused ? audio.play() : audio.pause(); };
+if ($('p-play')) $('p-play').onclick = () => { ensureGraph(); if (!audio.src) { const v = visibleTracks(); if (v.length) setQueue(v.slice(), 0); return; } audio.paused ? audio.play().catch(() => {}) : audio.pause(); };
 if ($('p-prev')) $('p-prev').onclick = () => { ensureGraph(); playNextIndex(-1); };
 if ($('p-next')) $('p-next').onclick = () => { ensureGraph(); playNextIndex(1); };
 

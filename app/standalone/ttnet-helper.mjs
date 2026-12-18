@@ -340,15 +340,27 @@ async function resolveTrack(trackId) {
   const cookie = readCookies();
   if (!cookie) return { ok: false, error: 'client not logged in' };
   const dev = deviceParams();
-  const plat = PLATFORM === 'darwin' ? 'device_platform=MacOS&os=Darwin' : 'device_platform=PC&os=Windows';
-  const q = `aid=386088&app_version=3.6.0&channel=official&${plat}&deviceid=${dev.deviceid}&installid=${dev.installid}`;
+  // 客户端 3.9.0 起 /luna/pc/track_v2 返回 HTTP 200 + 0 bytes(接口下线/风控),
+  // 换用 GetTrack 的 /luna/track(GET):一次返回 track_player.video_model
+  // (video_list + encrypt_info)与 lyric.content,正是下面 pickBestUrl/歌词解析的结构。
+  // 参数与 feed/song-tab 同款全量身份,版本跟客户端对齐(3.9.0/30090000)。
+  const q = new URLSearchParams({
+    aid: '386088', app_name: 'luna_pc', region: 'cn', geo_region: 'cn',
+    os_region: 'cn', sim_region: '', device_id: dev.deviceid, cdid: '', iid: '',
+    version_name: '3.9.0', version_code: '30090000', channel: 'official',
+    build_mode: 'master', network_carrier: '', ac: 'wifi',
+    tz_name: 'Asia/Shanghai', resolution: '',
+    device_platform: isMac ? 'macos' : 'windows',
+    device_type: isMac ? 'Mac' : 'Windows',
+    os_version: isMac ? 'macOS' : 'Windows 11',
+    fp: dev.deviceid,
+  });
   const r = await engineRequest(
-    `https://api.qishui.com/luna/pc/track_v2?${q}&track_id=${trackId}&media_type=track`,
-    'POST',
-    { cookie, 'content-type': 'application/json' },
-    JSON.stringify({ track_id: trackId, media_type: 'track', queue_type: 'favorite_track_playlist', scene_name: 'library' }),
+    `https://api.qishui.com/luna/track?${q.toString()}&track_id=${trackId}&type=full&media_type=track`,
+    'GET',
+    { cookie, 'content-type': 'application/json', 'user-agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36' },
   );
-  if (process.env.TTNET_DEBUG) console.error('DEBUG track_v2:', r.status, r.body.length, 'B,', r.body.slice(0, 150));
+  if (process.env.TTNET_DEBUG) console.error('DEBUG track:', r.status, r.body.length, 'B,', r.body.slice(0, 150));
   if (r.status !== 200 || !r.body) return { ok: false, error: `upstream ${r.status || 'error'}` };
   let payload = null;
   try { payload = JSON.parse(r.body); } catch (_) {}

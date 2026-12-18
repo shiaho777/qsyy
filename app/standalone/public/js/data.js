@@ -303,26 +303,38 @@ function playFeedTrack(t) {
   setQueue(list, idx, 'recommend');
 }
 
+// 同一时刻只跑一轮推荐加载：并发调用等上一轮结束后按当前场景重试，
+// 而不是直接早退把空网格留在屏幕上（快速点场景卡时上一轮还在飞）。
+let feedPending = null;
 async function loadFeed(fresh = false) {
-  if (state.feedLoading) return;
-  state.feedLoading = true;
-  const grid = $('feed-grid');
-  if (grid && !state.feed.length) grid.innerHTML = '<div class="feed-loading">正在加载推荐…</div>';
-  try {
-    const data = await api(`/api/feed?feedType=${state.feedType}${state.feedMode ? `&mode=${state.feedMode}` : ''}${fresh ? '&fresh=1' : ''}`);
-    state.feed = (data?.items || []).map(t => ({
-      id: String(t.id), name: t.name || '', artists: t.artists || [], album: t.album || '',
-      duration: Number(t.duration) || 0, cover: t.cover, colors: t.colors || [],
-      vip: Boolean(t.vip), qualities: t.qualities || [], lyric: Boolean(t.lyric),
-    }));
-    renderFeed();
-  } catch (e) {
-    state.feed = [];
-    if (grid) grid.innerHTML = `<div class="empty">${ICONS.warn}<br>推荐加载失败:${esc(e.message)}<br><button id="feed-retry" class="btn ghost">重试</button></div>`;
-    if ($('feed-retry')) $('feed-retry').onclick = () => loadFeed(true);
-  } finally {
-    state.feedLoading = false;
+  const mode = state.feedMode;
+  if (feedPending) {
+    try { await feedPending; } catch (_) {}
+    if (!fresh && state.feed.length && state.feedMode === mode) return;
   }
+  feedPending = (async () => {
+    state.feedLoading = true;
+    const grid = $('feed-grid');
+    if (grid && !state.feed.length) grid.innerHTML = '<div class="feed-loading">正在加载推荐…</div>';
+    try {
+      const data = await api(`/api/feed?feedType=${state.feedType}${state.feedMode ? `&mode=${state.feedMode}` : ''}${fresh ? '&fresh=1' : ''}`);
+      if (state.feedMode !== mode) return; // 场景已切换：丢弃过期结果
+      state.feed = (data?.items || []).map(t => ({
+        id: String(t.id), name: t.name || '', artists: t.artists || [], album: t.album || '',
+        duration: Number(t.duration) || 0, cover: t.cover, colors: t.colors || [],
+        vip: Boolean(t.vip), qualities: t.qualities || [], lyric: Boolean(t.lyric),
+      }));
+      renderFeed();
+    } catch (e) {
+      if (state.feedMode !== mode) return;
+      state.feed = [];
+      if (grid) grid.innerHTML = `<div class="empty">${ICONS.warn}<br>推荐加载失败:${esc(e.message)}<br><button id="feed-retry" class="btn ghost">重试</button></div>`;
+      if ($('feed-retry')) $('feed-retry').onclick = () => loadFeed(true);
+    } finally {
+      state.feedLoading = false;
+    }
+  })();
+  try { await feedPending; } finally { feedPending = null; }
 }
 
 async function openRecommend() {
