@@ -266,7 +266,11 @@ function feedCard(t, i) {
 function renderFeed() {
   const hero = $('hero');
   if (!hero) return;
-  const modeName = state.feedMode ? (state.sceneModes.find(m => m.queue === state.feedMode)?.name || '场景模式') : '';
+  const modeName = state.feedMode
+    ? (state.sceneModes.find(m => m.queue === state.feedMode)?.name
+      || LISTENING_TOP2.find(m => m.queue === state.feedMode)?.name
+      || '听歌模式')
+    : '';
   hero.innerHTML = `
     <div class="feed-hero-info">
       <div class="hero-kicker">${state.feedMode ? `SCENE · 官方场景` : 'FOR YOU · 官方推荐'}</div>
@@ -275,7 +279,7 @@ function renderFeed() {
       <div class="hero-actions">
         <button id="feed-play-all" class="btn primary">▶ 播放全部</button>
         <button id="feed-refresh" class="btn ghost">↻ 换一批</button>
-        ${state.feedMode ? '<button id="feed-back" class="btn ghost">← 返回场景</button>' : ''}
+        ${state.feedMode ? '<button id="feed-back" class="btn ghost">← 返回听歌模式</button>' : ''}
       </div>
     </div>`;
   const grid = $('feed-grid');
@@ -293,7 +297,7 @@ function renderFeed() {
     setQueue(state.feed.slice(), 0, 'recommend');
   };
   if ($('feed-refresh')) $('feed-refresh').onclick = () => loadFeed(true);
-  if ($('feed-back')) $('feed-back').onclick = () => renderSceneGrid();
+  if ($('feed-back')) $('feed-back').onclick = () => openListeningMode();
 }
 
 function playFeedTrack(t) {
@@ -357,7 +361,7 @@ async function openRecommend() {
   }
 }
 
-// ------------------------------------------------------------------ 场景模式（官方 feed_mode 目录）
+// ------------------------------------------------------------------ 听歌模式（对齐官方 SceneMode 页）
 
 const SCENE_FALLBACK = [
   { id: 4, queue: 'scene_mode_emo', name: '深夜 EMO' },
@@ -368,10 +372,6 @@ const SCENE_FALLBACK = [
   { id: 5, queue: 'scene_mode_happy', name: '快乐时光' },
   { id: 6, queue: 'scene_mode_focus', name: '专注模式' },
   { id: 12, queue: 'scene_mode_chinese_style', name: '国风' },
-  { id: 16, queue: 'scene_mode_nostalgic', name: '怀旧老歌' },
-  { id: 24, queue: 'scene_mode_rap', name: '说唱' },
-  { id: 28, queue: 'scene_mode_rock', name: '摇滚' },
-  { id: 29, queue: 'scene_mode_folk', name: '民谣' },
 ];
 
 async function loadSceneModes() {
@@ -384,80 +384,128 @@ async function loadSceneModes() {
   }
 }
 
-function sceneCard(m) {
-  // 无 icon 的条目（个别上游 feed_mode 不带图）用确定性渐变 + 首字占位，
-  // 而不是全卡统一深灰：颜色由 id 哈希出 hue，保证同名卡每次渲染一致。
-  const colors = m.icon
-    ? ['#2a3140', '#141821']
-    : placeholderColors(m.id ?? m.name ?? '');
+// 官方 FeedModeTop2 固定在前：熟悉 familiar / 新鲜 fresh，再接 feed_mode 前 6 项。
+const LISTENING_TOP2 = [
+  { queue: 'familiar', name: '熟悉模式' },
+  { queue: 'fresh', name: '新鲜模式' },
+];
+function listeningModeItems() {
+  return LISTENING_TOP2.concat((state.sceneModes || []).slice(0, 6));
+}
+
+function feedModeChip(m) {
   const el = document.createElement('div');
-  el.className = 'scene-card' + (state.feedMode === m.queue ? ' active' : '');
-  el.style.setProperty('--c1', colors[0]);
-  el.style.setProperty('--c2', colors[1]);
-  el.dataset.queue = m.queue;
+  el.className = 'feed-mode-chip' + (state.feedMode === m.queue ? ' active' : '');
   el.innerHTML = `
-    ${m.icon
-      ? `<img loading="lazy" src="${esc(m.icon)}" alt="">`
-      : `<div class="scene-fallback-char">${esc((m.name || '?').slice(0, 1))}</div>`}
-    <div class="scene-name">${esc(m.name)}</div>`;
+    ${m.icon ? `<img loading="lazy" src="${esc(m.icon)}" alt="">` : ''}
+    <span class="feed-mode-chip-name">${esc(m.name || '')}</span>
+    <span class="feed-mode-chip-arrow">›</span>`;
   el.onclick = () => openSceneFeed(m.queue);
   armImgs(el);
   return el;
 }
 
-function placeholderColors(seed) {
-  const text = String(seed);
-  let h = 0;
-  for (let i = 0; i < text.length; i++) h = (h * 31 + text.charCodeAt(i)) >>> 0;
-  const hue = h % 360;
-  const h2 = (hue + 40) % 360;
-  return [hslHex(hue, 0.34, 0.30), hslHex(h2, 0.30, 0.18)];
-}
+// 「探索更多新模式」的卡片墙（官方 DiscoverMixItem），封面按官方做法用
+// cover_url_list[0] 的 uri + urls + template_prefix，通过 /api/cover 代理取图。
+const discoverState = { items: [], hasMore: true, loading: false, loadedView: false };
 
-function hslHex(h, s, l) { // s、l 都是 0..1
-  const a = s * Math.min(l, 1 - l);
-  const f = n => {
-    const k = (n + h / 30) % 12;
-    const c = l - a * Math.max(-1, Math.min(k - 3, Math.min(9 - k, 1)));
-    return Math.round(255 * c).toString(16).padStart(2, '0');
-  };
-  return `#${f(0)}${f(8)}${f(4)}`;
-}
-
-function renderSceneGrid() {
-  setMainMode('scene');
-  document.querySelectorAll('#playlists .pl-item, #stores .pl-item').forEach(el => el.classList.remove('active'));
-  const main = document.querySelector('.main');
-  if (main) main.scrollTop = 0;
-  const hero = $('hero');
-  if (hero) hero.innerHTML = `
-    <div class="feed-hero-info">
-      <div class="hero-kicker">SCENE · 官方场景</div>
-      <div class="hero-title">场景模式</div>
-      <div class="hero-sub">按场景挑选心情 · 点卡片立即播放</div>
+function discoverCard(c) {
+  const el = document.createElement('div');
+  el.className = 'discover-mix-item';
+  const cover = c.cover ? coverUrl(c.cover, 300) : '';
+  const tint = String(c.color || '2a3140').replace(/[^0-9a-fA-F]/g, '').slice(0, 6) || '2a3140';
+  el.innerHTML = `
+    <div class="cover_wrapper" style="background:linear-gradient(135deg,#${esc(tint)},#141821)">
+      ${cover ? `<img class="cover" loading="lazy" src="${esc(cover)}" alt="">` : ''}
+      <div class="status_wrapper"><span class="discover-play">▶</span></div>
+    </div>
+    <div class="text_wrapper">
+      <div class="title">${esc(c.title || '')}</div>
+      ${c.desc ? `<div class="sub_title">${esc(c.desc)}</div>` : ''}
     </div>`;
-  const grid = $('scene-grid');
+  el.onclick = () => openDiscoverCard(c);
+  armImgs(el);
+  return el;
+}
+
+async function openDiscoverCard(c) {
+  if (!c || !c.id) return;
+  if (c.type === 'playlist') {
+    await openPlaylist({ id: c.id, title: c.title || '歌单', cover: c.cover, count: 0 });
+    return;
+  }
+  toast('加载电台…');
+  try {
+    // 官方点 radio 卡直接进电台播放页：用该卡的 flow_type 拉首批曲目入队即播，
+    // 与 openSceneFeed 同款（后续页由播放器现有续播机制接管）。
+    const data = await api(`/api/radio/${encodeURIComponent(c.id)}?flow_type=${c.flowType || 1}`);
+    const tracks = Array.isArray(data?.items) ? data.items : [];
+    if (!tracks.length) { toast('这个电台暂时没有曲目', 'err'); return; }
+    state.feedMode = '';
+    state.feed = tracks;
+    renderFeed();
+    setQueue(tracks.slice(), 0, 'radio');
+    openNowPlaying();
+    ensureGraph();
+    audio.play().catch(() => {});
+  } catch (e) { toast(`电台加载失败:${e.message}`, 'err'); }
+}
+
+function renderDiscoverGrid() {
+  const grid = $('discover-grid');
   if (!grid) return;
   grid.innerHTML = '';
   const frag = document.createDocumentFragment();
-  state.sceneModes.forEach(m => frag.appendChild(sceneCard(m)));
+  discoverState.items.forEach(c => frag.appendChild(discoverCard(c)));
   grid.appendChild(frag);
-  const feedGrid = $('feed-grid');
-  if (feedGrid) feedGrid.innerHTML = '';
+  const more = $('discover-more');
+  if (more) {
+    more.style.display = discoverState.hasMore ? '' : 'none';
+    more.disabled = discoverState.loading;
+    more.textContent = discoverState.loading ? '加载中…' : '加载更多';
+  }
 }
 
-async function openSceneMode() {
-  await loadSceneModes();
-  renderSceneGrid();
+async function loadDiscoverView() {
+  if (discoverState.loadedView) return;
+  discoverState.loading = true;
+  try {
+    const data = await api('/api/discover');
+    discoverState.items = Array.isArray(data?.items) ? data.items : [];
+    // 官方 DiscoverView 只给首屏卡墙（不带顶层 has_more），滚动到底部再走
+    // DiscoverMix 分页；所以 view 之后始终允许点一次「加载更多」进 mix。
+    discoverState.hasMore = true;
+  } catch (_) {
+    discoverState.items = [];
+    discoverState.hasMore = false;
+  } finally {
+    discoverState.loading = false;
+    discoverState.loadedView = true;
+  }
 }
 
-// 听歌模式列表页（对齐官方 SceneMode 页）：页首「常用模式」两张文字卡
-// （熟悉 familiar / 新鲜 fresh，官方 feedModeTop2 固定项），下方「探索更多新模式」
-// 复用场景目录网格。点常用卡直接进对应推荐流，与官方点击即开 feed 一致。
-const LISTENING_TOP2 = [
-  { queue: 'scene_mode_familiar', name: '熟悉模式', sub: '越听越懂你' },
-  { queue: 'scene_mode_fresh', name: '新鲜模式', sub: '探索新歌新风格' },
-];
+async function loadMoreDiscover() {
+  if (discoverState.loading || !discoverState.hasMore) return;
+  discoverState.loading = true;
+  renderDiscoverGrid();
+  try {
+    const exposure = discoverState.items.map(c => c.id).filter(Boolean).slice(-60);
+    const data = await api('/api/discover/mix', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ exposure_radio_list: exposure }),
+    });
+    const items = Array.isArray(data?.items) ? data.items : [];
+    const seen = new Set(discoverState.items.map(c => c.id));
+    discoverState.items.push(...items.filter(c => !seen.has(c.id)));
+    discoverState.hasMore = Boolean(data?.hasMore) && items.length > 0;
+  } catch (_) {
+    discoverState.hasMore = false;
+  } finally {
+    discoverState.loading = false;
+    renderDiscoverGrid();
+  }
+}
 
 function renderListeningGrid() {
   setMainMode('listening');
@@ -474,37 +522,28 @@ function renderListeningGrid() {
   const grid = $('listening-grid');
   if (!grid) return;
   grid.innerHTML = '';
-  // —— 常用模式 ——
   const cap1 = document.createElement('div');
   cap1.className = 'grid-caption';
   cap1.textContent = '常用模式';
   grid.appendChild(cap1);
-  const topRow = document.createElement('div');
-  topRow.className = 'listening-top';
-  LISTENING_TOP2.forEach(m => {
-    const card = document.createElement('div');
-    card.className = 'listening-card' + (state.feedMode === m.queue ? ' active' : '');
-    card.innerHTML = `
-      <div class="listening-name">${esc(m.name)}</div>
-      <div class="listening-sub">${esc(m.sub)}</div>
-      <div class="listening-go">▶</div>`;
-    card.onclick = () => openSceneFeed(m.queue);
-    topRow.appendChild(card);
-  });
-  grid.appendChild(topRow);
-  // —— 探索更多 ——
+  const chips = document.createElement('div');
+  chips.className = 'feed-mode-chips';
+  listeningModeItems().forEach(m => chips.appendChild(feedModeChip(m)));
+  grid.appendChild(chips);
   const cap2 = document.createElement('div');
   cap2.className = 'grid-caption';
   cap2.textContent = '探索更多新模式';
   grid.appendChild(cap2);
-  const more = document.createElement('div');
-  more.className = 'scene-grid-inline';
-  const frag = document.createDocumentFragment();
-  state.sceneModes.forEach(m => frag.appendChild(sceneCard(m)));
-  more.appendChild(frag);
-  grid.appendChild(more);
+  const mixWrap = document.createElement('div');
+  mixWrap.className = 'discover-wrap';
+  mixWrap.innerHTML = '<div id="discover-grid" class="discover-grid"></div><button id="discover-more" class="btn ghost discover-more">加载更多</button>';
+  grid.appendChild(mixWrap);
+  const more = $('discover-more');
+  if (more) more.onclick = loadMoreDiscover;
   const feedGrid = $('feed-grid');
   if (feedGrid) feedGrid.innerHTML = '';
+  renderDiscoverGrid();
+  loadDiscoverView().then(renderDiscoverGrid);
 }
 
 async function openListeningMode() {

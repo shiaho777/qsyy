@@ -275,40 +275,7 @@ body.mode-recommend #sentinel { display: none; }
 .feed-loading, .feed-grid .empty { grid-column: 1 / -1; padding: 80px 0; text-align: center; color: var(--muted); }
 .feed-card.featured .feed-art { box-shadow: 0 16px 46px rgba(var(--glow), .32), 0 0 0 1px rgba(255,255,255,.1); }
 
-/* 场景模式：官方 feed_mode 目录卡片（深夜EMO/助眠/DJ…），选中后推荐流按场景出歌 */
-.scene-grid { display: none; }
-body.mode-scene .scene-grid {
-  display: grid; grid-template-columns: repeat(auto-fill, minmax(118px, 1fr));
-  gap: 14px 12px; padding: 4px 0 26px;
-}
-body.mode-scene .toolbar,
-body.mode-scene #list-head,
-body.mode-scene .tracks,
-body.mode-scene #sentinel { display: none; }
-body.mode-scene .hero { min-height: 0; margin-bottom: 20px; }
-.scene-card {
-  position: relative; cursor: pointer; border-radius: var(--r-md); overflow: hidden;
-  aspect-ratio: 1; display: grid; align-content: end; padding: 12px;
-  background: linear-gradient(145deg, var(--c1), var(--c2));
-  box-shadow: 0 10px 26px rgba(0,0,0,.4);
-  animation: rowIn 380ms var(--ease-out) both;
-  transition: transform var(--t-fast) var(--ease);
-}
-.scene-card:hover { transform: translateY(-2px); }
-.scene-card img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; opacity: 0; transition: opacity var(--t-med) var(--ease); }
-.scene-card img.loaded { opacity: 1; }
-.scene-card::after { content: ''; position: absolute; inset: 0; background: linear-gradient(0deg, rgba(0,0,0,.5), transparent 55%); }
-.scene-card.active { outline: 2px solid var(--accent); outline-offset: 2px; }
-/* 无图场景卡的占位首字（sceneCard 在 icon 缺失时注入） */
-.scene-fallback-char {
-  position: absolute; inset: 0; display: grid; place-items: center;
-  font-size: calc(var(--fs-md) * 2.4); font-weight: 800; color: rgba(255,255,255,.32);
-  letter-spacing: 0;
-}
-.scene-name { position: relative; z-index: 1; font-size: var(--fs-md); font-weight: 700; color: #fff; text-shadow: 0 2px 8px rgba(0,0,0,.6); }
-.scene-sub { position: relative; z-index: 1; font-size: var(--fs-xs); color: rgba(255,255,255,.78); }
-
-/* 听歌模式列表页（对齐官方 SceneMode）：常用模式文字卡 + 探索更多网格 */
+/* 听歌模式（对齐官方 SceneMode）：常用模式横卡 + DiscoverMix 卡墙 */
 .listening-grid { display: none; }
 body.mode-listening .listening-grid { display: block; padding: 4px 0 26px; }
 body.mode-listening .toolbar,
@@ -317,30 +284,54 @@ body.mode-listening .tracks,
 body.mode-listening #sentinel { display: none; }
 body.mode-listening .hero { min-height: 0; margin-bottom: 20px; }
 .grid-caption { font-size: var(--fs-sm); font-weight: 700; color: var(--text-dim); margin: 6px 0 12px; }
-.listening-top { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; margin-bottom: 22px; }
-.listening-card {
-  position: relative; cursor: pointer; overflow: hidden; border-radius: var(--r-md);
-  padding: 18px 16px 16px; min-height: 96px;
-  background: linear-gradient(145deg, #2a3140, #141821);
-  box-shadow: 0 10px 26px rgba(0,0,0,.4);
-  animation: rowIn 380ms var(--ease-out) both;
-  transition: transform var(--t-fast) var(--ease);
+.feed-mode-chips { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 10px; margin-bottom: 22px; }
+.feed-mode-chip {
+  height: 48px; padding: 0 12px; display: flex; align-items: center; gap: 8px;
+  border-radius: 12px; background: rgba(255,255,255,.07); color: rgba(255,255,255,.85);
+  cursor: pointer; transition: background var(--t-fast) var(--ease); overflow: hidden;
 }
-.listening-card:hover { transform: translateY(-2px); }
-.listening-card.active { outline: 2px solid var(--accent); outline-offset: 2px; }
-.listening-name { font-size: calc(var(--fs-md) * 1.2); font-weight: 800; color: #fff; }
-.listening-sub { font-size: var(--fs-xs); color: rgba(255,255,255,.62); margin-top: 6px; }
-.listening-go {
-  position: absolute; right: 14px; bottom: 12px; width: 28px; height: 28px;
-  display: grid; place-items: center; border-radius: 50%;
-  background: rgba(255,255,255,.12); color: #fff; font-size: 12px;
-  opacity: 0; transition: opacity var(--t-fast) var(--ease);
+.feed-mode-chip:hover { background: rgba(255,255,255,.13); }
+.feed-mode-chip.active { outline: 2px solid var(--accent); outline-offset: 2px; }
+.feed-mode-chip img { width: 30px; height: 30px; border-radius: 9px; object-fit: cover; flex: 0 0 auto; opacity: 0; transition: opacity var(--t-med) var(--ease); }
+.feed-mode-chip img.loaded { opacity: 1; }
+.feed-mode-chip-name { flex: 1; min-width: 0; font-size: 14px; font-weight: 500; line-height: 1.2; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
+.feed-mode-chip-arrow { color: rgba(255,255,255,.45); font-size: 18px; }
+
+.discover-wrap { display: flex; flex-direction: column; align-items: center; gap: 18px; }
+.discover-grid {
+  display: grid; grid-template-columns: repeat(auto-fill, minmax(187px, 1fr));
+  gap: 16px 12px; width: 100%;
 }
-.listening-card:hover .listening-go { opacity: 1; }
-.scene-grid-inline {
-  display: grid; grid-template-columns: repeat(auto-fill, minmax(118px, 1fr));
-  gap: 14px 12px;
+.discover-mix-item { position: relative; aspect-ratio: 3 / 2; cursor: pointer; display: flex; flex-direction: column; }
+.discover-mix-item .cover_wrapper {
+  position: relative; width: 100%; height: 100%; overflow: hidden; border-radius: 12px;
+  display: flex; align-items: center; justify-content: center;
 }
+.discover-mix-item .cover_wrapper::before {
+  content: ''; position: absolute; inset: 0; background: rgba(0,0,0,0);
+  transition: background var(--t-fast) var(--ease); z-index: 2;
+}
+.discover-mix-item:hover .cover_wrapper::before { background: rgba(0,0,0,.35); }
+.discover-mix-item .cover {
+  position: absolute; left: 10%; bottom: 0; width: 100%; height: 100%; object-fit: cover;
+  object-position: center bottom; -webkit-mask-image: radial-gradient(circle farthest-side at top right, #000 0%, transparent 100%);
+  mask-image: radial-gradient(circle farthest-side at top right, #000 0%, transparent 100%);
+  opacity: 0; transition: opacity var(--t-med) var(--ease);
+}
+.discover-mix-item .cover.loaded { opacity: 1; }
+.discover-mix-item .status_wrapper {
+  display: none; position: absolute; inset: 0; z-index: 3;
+  align-items: center; justify-content: center;
+}
+.discover-mix-item:hover .status_wrapper { display: flex; }
+.discover-play {
+  width: 44px; height: 44px; border-radius: 50%; display: grid; place-items: center;
+  background: rgba(255,255,255,.9); color: #141821; font-size: 16px;
+}
+.discover-mix-item .text_wrapper { position: absolute; bottom: 12px; left: 0; width: 100%; padding: 0 12px; z-index: 1; }
+.discover-mix-item .title { color: #fff; font-size: 16px; font-weight: 600; line-height: normal; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; text-shadow: 0 2px 8px rgba(0,0,0,.65); }
+.discover-mix-item .sub_title { color: rgba(255,255,255,.7); font-size: 13px; line-height: 18px; margin-top: 2px; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
+.discover-more { min-width: 160px; }
 
 /* toolbar */
 .toolbar { display: flex; align-items: center; justify-content: space-between; gap: 14px; margin: 4px 0 12px; }

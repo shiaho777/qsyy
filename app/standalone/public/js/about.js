@@ -208,7 +208,6 @@ setInterval(loadStats, 10 * 60 * 1000);
   };
   if ($('sidebar-toggle')) $('sidebar-toggle').onclick = () => setDrawer(!sidebar?.classList.contains('open'));
   if ($('nav-recommend')) $('nav-recommend').onclick = () => { setDrawer(false); openRecommend(); };
-  if ($('nav-scene')) $('nav-scene').onclick = () => { setDrawer(false); openSceneMode(); };
   if ($('nav-listening')) $('nav-listening').onclick = () => { setDrawer(false); openListeningMode(); };
   if (backdrop) backdrop.onclick = () => setDrawer(false);
   // picking a playlist closes the drawer (openPlaylist is delegated further up)
