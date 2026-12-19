@@ -333,6 +333,36 @@ body.mode-listening .hero { min-height: 0; margin-bottom: 20px; }
 .discover-mix-item .sub_title { color: rgba(255,255,255,.7); font-size: 13px; line-height: 18px; margin-top: 2px; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
 .discover-more { min-width: 160px; }
 
+/* 常用模式双大卡（对齐官方 FeedModeTop2） */
+.top-mode-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; margin-bottom: 24px; }
+.top-mode-card {
+  min-height: 118px; padding: 20px 22px; border-radius: 14px; background: rgba(255,255,255,.06);
+  display: flex; flex-direction: column; justify-content: center; cursor: pointer;
+  transition: background var(--t-fast) var(--ease);
+}
+.top-mode-card:hover { background: rgba(255,255,255,.12); }
+.top-mode-title { font-size: 19px; font-weight: 700; color: #fff; }
+.top-mode-desc { margin-top: 8px; font-size: 13px; color: rgba(255,255,255,.5); }
+
+/* 场景模式图标网格（对齐官方 SceneModeItem：白色剪影 + 名称） */
+.scene-icon-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 12px; }
+.scene-icon-card {
+  position: relative; aspect-ratio: 1.1; border-radius: 14px; background: rgba(255,255,255,.06);
+  overflow: hidden; cursor: pointer; display: flex; align-items: center; justify-content: center;
+  transition: background var(--t-fast) var(--ease);
+}
+.scene-icon-card:hover { background: rgba(255,255,255,.12); }
+.scene-icon {
+  width: 100%; height: 100%; object-fit: contain; padding: 16px 16px 32px;
+  opacity: 0; transition: opacity var(--t-med) var(--ease);
+}
+.scene-icon.loaded { opacity: 1; }
+.scene-icon-name {
+  position: absolute; left: 12px; bottom: 10px; font-size: 13px; font-weight: 600;
+  color: #fff; text-shadow: 0 1px 6px rgba(0,0,0,.7);
+}
+.scene-icon-fallback { width: 56%; height: 56%; border-radius: 12px; background: rgba(255,255,255,.12); }
+
 /* toolbar */
 .toolbar { display: flex; align-items: center; justify-content: space-between; gap: 14px; margin: 4px 0 12px; }
 .search-wrap { flex: 1; max-width: 320px; position: relative; }
