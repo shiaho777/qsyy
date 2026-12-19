@@ -71,7 +71,14 @@ async function loadStores() {
   } catch (_) {}
 }
 
-function setMainMode() {
+function setMainMode(mode) {
+  state.mainMode = mode || 'playlist';
+  document.body.classList.toggle('mode-recommend', state.mainMode === 'recommend');
+  document.body.classList.toggle('mode-listening', state.mainMode === 'listening');
+  const activeId = state.mainMode === 'recommend' ? 'nav-recommend'
+    : state.mainMode === 'listening' ? 'nav-listening' : null;
+  document.querySelectorAll('.nav-main-item').forEach(el =>
+    el.classList.toggle('active', el.id === activeId));
   document.querySelector('.toolbar')?.classList.remove('hidden');
   $('list-head')?.classList.remove('hidden');
   $('sentinel')?.classList.remove('hidden');

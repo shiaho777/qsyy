@@ -34,6 +34,7 @@ import { createPlayerControlHub } from './player-control.mjs';
 import { parseTtmlIndex, matchTtmlEntry, searchTtmlEntries, isSafeTtmlFile, ttmlIndexUrls, ttmlFileUrls, hasWordTimings } from './ttml-db.mjs';
 import { buildFoliaLyricPayload } from './lyric-api.mjs';
 import { markChorus } from './chorus.mjs';
+import { normalizeDiscoverItems, normalizeRadioTracks, exposureIds } from './discover.mjs';
 
 const require = createRequire(import.meta.url);
 const { RestoreService } = require('../bridge/lib/restore-service.js');
@@ -384,7 +385,10 @@ function upstream(pathname, search = '', method = 'GET', body = null, ttlMs = 0)
           'user-agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/126.0.0.0 Safari/537.36',
           cookie,
           accept: 'application/json, text/plain, */*',
-          ...(body ? { 'content-type': 'application/json' } : {}),
+          ...(body ? {
+            'content-type': 'application/json',
+            'content-length': Buffer.byteLength(JSON.stringify(body)),
+          } : {}),
         },
       }, response => {
         const chunks = [];
@@ -916,8 +920,11 @@ function downloadImage(url, maxBytes = 3 * 1024 * 1024) {
 // own signed network stack (mssdk), using the client's session. Crashes are
 // contained (native CHECK failures kill only the helper; we respawn on demand).
 let ttnetChild = null;
-const ttnetWaiters = [];
+// resolve 与 feed 共用一个 helper 子进程，响应按 cmd 回投；按 cmd 分队列，
+// 避免两类请求错配 waiter（helper 侧 pending 计数本身支持并发）。
+const ttnetWaiters = { resolve: [], feed: [] };
 const ttnetCache = new Map(); // trackId → { result, at }
+const feedCache = new Map();  // feedType|feedMode → { result, at }
 
 function ttnetHealthy() {
   return ttnetChild && !ttnetChild.killed && ttnetChild.exitCode === null;
@@ -955,8 +962,8 @@ function spawnTtnetHelper() {
       try {
         const msg = JSON.parse(line);
         if (msg.cmd === 'hello') child.__ready = Boolean(msg.ok);
-        if (msg.cmd === 'resolve') {
-          const waiter = ttnetWaiters.shift();
+        if (msg.cmd === 'resolve' || msg.cmd === 'feed') {
+          const waiter = ttnetWaiters[msg.cmd].shift();
           if (waiter) waiter(msg);
         }
       } catch (_) {}
@@ -980,9 +987,11 @@ function spawnTtnetHelper() {
 // Reject every pending waiter (their promise resolves null → caller falls
 // back to the web-session path or reports unavailable).
 function failAllTtnetWaiters(reason) {
-  while (ttnetWaiters.length) {
-    const waiter = ttnetWaiters.shift();
-    try { waiter({ ok: false, error: reason }); } catch (_) {}
+  for (const queue of Object.values(ttnetWaiters)) {
+    while (queue.length) {
+      const waiter = queue.shift();
+      try { waiter({ ok: false, error: reason }); } catch (_) {}
+    }
   }
 }
 
@@ -1029,22 +1038,23 @@ async function ttnetResolve(trackId, opts = {}) {
     if (!child) return null;
     for (let i = 0; i < 40 && !child.__ready; i += 1) await new Promise(r => setTimeout(r, 100));
     if (!child.__ready) return null;
+    const queue = ttnetWaiters.resolve;
     const result = await new Promise(resolve => {
       const waiter = msg => { clearTimeout(timer); resolve(msg); };
       const timer = setTimeout(() => {
-        const idx = ttnetWaiters.indexOf(waiter);
-        if (idx >= 0) ttnetWaiters.splice(idx, 1);
+        const idx = queue.indexOf(waiter);
+        if (idx >= 0) queue.splice(idx, 1);
         console.error('[ttnet] resolve timeout', trackId, 'ready=', Boolean(child.__ready));
         resolve(null);
       }, 20000);
-      ttnetWaiters.push(waiter);
+      queue.push(waiter);
       try {
         child.stdin.write(JSON.stringify({ cmd: 'resolve', trackId: String(trackId) }) + '\n');
       } catch (error) {
         // EPIPE: the helper died between the health check and the write
         clearTimeout(timer);
-        const idx = ttnetWaiters.indexOf(waiter);
-        if (idx >= 0) ttnetWaiters.splice(idx, 1);
+        const idx = queue.indexOf(waiter);
+        if (idx >= 0) queue.splice(idx, 1);
         resolve(null);
       }
     });
@@ -1064,6 +1074,92 @@ async function ttnetResolve(trackId, opts = {}) {
   } finally {
     releaseTtnetTurn();
   }
+}
+
+// 首页推荐流：走 helper 的签名网络栈，5 分钟缓存，失败回退彩色占位由前端处理。
+async function ttnetFeed(feedType = 1, opts = {}) {
+  const feedMode = String(opts.feedMode || '').slice(0, 64);
+  const cacheKey = `${feedType}|${feedMode}`;
+  const cached = feedCache.get(cacheKey);
+  if (!opts.fresh && cached && Date.now() - cached.at < 5 * 60 * 1000) return cached.result;
+  await acquireTtnetTurn();
+  try {
+    let child = ttnetChild;
+    if (!ttnetHealthy()) child = spawnTtnetHelper();
+    if (!child) return null;
+    for (let i = 0; i < 40 && !child.__ready; i += 1) await new Promise(r => setTimeout(r, 100));
+    if (!child.__ready) return null;
+    const queue = ttnetWaiters.feed;
+    const result = await new Promise(resolve => {
+      const waiter = msg => { clearTimeout(timer); resolve(msg); };
+      const timer = setTimeout(() => {
+        const idx = queue.indexOf(waiter);
+        if (idx >= 0) queue.splice(idx, 1);
+        console.error('[ttnet] feed timeout', feedType, 'ready=', Boolean(child.__ready));
+        resolve(null);
+      }, 20000);
+      queue.push(waiter);
+      try {
+        child.stdin.write(JSON.stringify({ cmd: 'feed', feedType, count: 30, feedMode }) + '\n');
+      } catch (error) {
+        clearTimeout(timer);
+        const idx = queue.indexOf(waiter);
+        if (idx >= 0) queue.splice(idx, 1);
+        resolve(null);
+      }
+    });
+    const settled = result || { ok: false, error: 'no-response' };
+    if (settled.ok) feedCache.set(cacheKey, { result: settled, at: Date.now() });
+    return settled;
+  } finally {
+    releaseTtnetTurn();
+  }
+}
+
+// 听歌模式「探索更多新模式」：官方 DiscoverView / DiscoverMix / 电台曲目。
+// 这些接口用客户端 Cookies 即可（实测匿名/客户端 cookie 都返回 200），走普通
+// upstream POST，不必占用 helper 的签名队列。discover view 结果缓存 6 小时，
+// mix 带曝光列表不缓存，电台曲目缓存 5 分钟。
+const discoverViewCache = { value: null, at: 0 };
+async function ttnetDiscover(which, opts = {}) {
+  if (which === 'view') {
+    if (discoverViewCache.value && Date.now() - discoverViewCache.at < 6 * 60 * 60 * 1000) {
+      return { ok: true, ...discoverViewCache.value };
+    }
+    const result = await upstream('/luna/pc/discover', '', 'POST', { first_request: true, pc_new_discover_request: true });
+    const json = result?.json;
+    if (result?.status !== 200 || !json?.blocks) return { ok: false, error: `upstream ${result?.status || 'error'}` };
+    const normalized = normalizeDiscoverItems(json);
+    discoverViewCache.value = normalized;
+    discoverViewCache.at = Date.now();
+    return { ok: true, ...normalized };
+  }
+  const body = {
+    block_type: 'discover_playlist_mix',
+    sub_channel_id: -2,
+    exposure_radio_list: Array.isArray(opts.exposure_radio_list) ? opts.exposure_radio_list : [],
+  };
+  const result = await upstream('/luna/pc/discover/mix', '', 'POST', body);
+  const json = result?.json;
+  if (result?.status !== 200 || !json?.inner_block) return { ok: false, error: `upstream ${result?.status || 'error'}` };
+  return { ok: true, ...normalizeDiscoverItems(json) };
+}
+
+const radioCache = new Map();
+async function ttnetRadio(id, opts = {}) {
+  if (!id) return { ok: false, error: 'missing radio id' };
+  const key = `${id}|${opts.flowType || 1}|${opts.cursor || ''}`;
+  const hit = radioCache.get(key);
+  if (hit && Date.now() - hit.at < 5 * 60 * 1000) return { ok: true, ...hit.value };
+  const body = { radio_id: id, flow_type: opts.flowType || 1 };
+  if (opts.cursor) body.cursor = opts.cursor;
+  const result = await upstream('/luna/pc/feed/radio/tracks', '', 'POST', body);
+  const json = result?.json;
+  if (result?.status !== 200 || !Array.isArray(json?.items)) return { ok: false, error: `upstream ${result?.status || 'error'}` };
+  const value = normalizeRadioTracks(json);
+  radioCache.set(key, { value, at: Date.now() });
+  if (radioCache.size > 120) radioCache.delete(radioCache.keys().next().value);
+  return { ok: true, ...value };
 }
 
 // ---------------------------------------------------------------- web session (QR login → online playback)
@@ -1123,7 +1219,8 @@ const PASSPORT_HEADERS = {
   'bd-ticket-guard-server-cert-sn': '0',
 };
 
-const qrPending = new Map(); // token → { cookies, device_id, install_id, createdAt }
+const qrPending = new Map();
+const driverLog = []; // token → { cookies, device_id, install_id, createdAt }
 const QR_STATE_FILE = path.join(DECRYPT_DIR, 'qr-pending.json');
 
 function persistQrState() {
@@ -2612,12 +2709,13 @@ const serverHandler = async (request, response) => {
       response.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' }).end(staticFiles.index);
       return;
     }
-    for (const file of ['style.css', 'manifest.webmanifest', 'qr-signer.html', 'desktop-lyrics.html', 'obs.html', 'obs-stage.html', 'obs-card.html']) {
+    for (const file of ['style.css', 'manifest.webmanifest', 'qr-signer.html', 'qr-driver.html', 'desktop-lyrics.html', 'obs.html', 'obs-stage.html', 'obs-card.html']) {
       if (url.pathname === `/${file}`) {
         const types = {
           'style.css': 'text/css',
           'manifest.webmanifest': 'application/manifest+json',
           'qr-signer.html': 'text/html',
+          'qr-driver.html': 'text/html',
           'desktop-lyrics.html': 'text/html',
           'obs.html': 'text/html',
           'obs-stage.html': 'text/html',
@@ -2713,6 +2811,59 @@ const serverHandler = async (request, response) => {
     if (route === 'GET /api/me') {
       const result = await upstream('/luna/pc/me', '', 'GET', null, 30000);
       sendJson(response, 200, result.json);
+      return;
+    }
+    if (route === 'GET /api/feed') {
+      const ft = Math.max(1, Math.min(20, Number(url.searchParams.get('feedType')) || 1));
+      const feedMode = String(url.searchParams.get('mode') || '').replace(/[^a-z0-9_]/gi, '').slice(0, 64);
+      const result = await ttnetFeed(ft, { fresh: url.searchParams.has('fresh'), feedMode });
+      if (!result?.ok) { sendJson(response, 502, { error: result?.error || 'feed unavailable', items: [] }); return; }
+      sendJson(response, 200, result);
+      return;
+    }
+    if (route === 'GET /api/feed-modes') {
+      // 场景模式目录：来自 luna/pc/feed/mode（GET 匿名可访问，无签名要求）
+      const result = await upstream('/luna/pc/feed/mode', '', 'GET', null, 21600000);
+      const json = result?.json || {};
+      const modes = [];
+      for (const block of json.feed_mode_block || []) {
+        for (const m of block.feed_mode || []) {
+          const ent = m?.entity?.feed_scene_mode;
+          if (!ent?.sub_queue_type) continue;
+          const urls = m?.url_info?.urls || [];
+          // 模板必须带处理指令才被 CDN 接受(裸 ~tplv-xxx 返回 400),且要保 PNG
+          // 透明底: -crop-center:300:300.jpg 会转 JPEG 白底盖掉图标,-image.png 原样输出。
+          const prefix = m?.url_info?.template_prefix ? `~${m.url_info.template_prefix}-image.png` : '';
+          modes.push({ id: ent.scene_mode_id, queue: ent.sub_queue_type, name: m.text || '', icon: urls[0] ? `${urls[0]}${m.url_info.uri || ''}${prefix}` : null });
+        }
+      }
+      sendJson(response, 200, { ok: true, modes });
+      return;
+    }
+    // 听歌模式「探索更多新模式」：官方 DiscoverView / DiscoverMix 接口。
+    // 都是 POST 签名接口，复用 helper 的签名栈（与 feed 同款），由 server 转发。
+    if (route === 'GET /api/discover') {
+      const result = await ttnetDiscover('view', {});
+      if (!result?.ok) { sendJson(response, 502, { ok: false, error: result?.error || 'discover unavailable', items: [] }); return; }
+      sendJson(response, 200, result);
+      return;
+    }
+    if (route === 'POST /api/discover/mix') {
+      const input = await readBody(request);
+      const exposure = Array.isArray(input.exposure_radio_list)
+        ? input.exposure_radio_list.map(String).filter(Boolean).slice(-60) : [];
+      const result = await ttnetDiscover('mix', { exposure_radio_list: exposure });
+      if (!result?.ok) { sendJson(response, 502, { ok: false, error: result?.error || 'discover unavailable', items: [] }); return; }
+      sendJson(response, 200, result);
+      return;
+    }
+    if (url.pathname.startsWith('/api/radio/') && request.method === 'GET') {
+      const id = url.pathname.slice('/api/radio/'.length).replace(/[^0-9a-zA-Z_-]/g, '').slice(0, 64);
+      const flowType = Number(url.searchParams.get('flow_type')) === 2 ? 2 : 1;
+      const cursor = String(url.searchParams.get('cursor') || '').replace(/[^0-9a-zA-Z_-]/g, '').slice(0, 32);
+      const result = await ttnetRadio(id, { flowType, cursor });
+      if (!result?.ok) { sendJson(response, 502, { ok: false, error: result?.error || 'radio unavailable', items: [] }); return; }
+      sendJson(response, 200, result);
       return;
     }
     if (route === 'GET /api/playlists') {
@@ -2864,6 +3015,23 @@ const serverHandler = async (request, response) => {
       catch (error) { sendJson(response, 500, { ok: false, error: error.message }); }
       return;
     }
+    if (route === 'GET /api/weblogin/qr-embed') {
+      try {
+        const qr = await createQrLogin();
+        const b64 = Buffer.from(qr.qrcode.split(',')[1], 'base64').toString('base64');
+        const html = [
+          '<!DOCTYPE html><html><head><meta charset="utf-8"><meta http-equiv="refresh" content="100">',
+          '<title>扫码登录汽水</title>',
+          '<style>body{background:#fff;margin:0;display:flex;flex-direction:column;align-items:center;justify-content:center;height:100vh;font-family:sans-serif}',
+          'img{width:400px;height:400px;image-rendering:pixelated}h2{color:#111;margin:12px}p{color:#555}</style></head>',
+          '<body><h2>请用汽水音乐 App 扫码</h2>',
+          '<img src="data:image/svg+xml;base64,' + b64 + '">',
+          '<p>扫码后请在手机上点「确认登录」 · 每100秒自动刷新</p></body></html>',
+        ].join('');
+        response.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' }).end(html);
+      } catch (error) { sendJson(response, 500, { ok: false, error: error.message }); }
+      return;
+    }
     if (url.pathname.startsWith('/api/weblogin/poll-spec') && request.method === 'GET') {
       const spec = qrPollSpec(url.searchParams.get('token') || '');
       if (!spec) { sendJson(response, 404, { ok: false, error: '二维码已过期,请重新生成' }); return; }
@@ -2873,6 +3041,36 @@ const serverHandler = async (request, response) => {
     if (url.pathname.startsWith('/api/weblogin/poll') && request.method === 'GET') {
       const peek = url.searchParams.get('peek') === '1';
       sendJson(response, 200, { ok: true, ...(await pollQrLogin(url.searchParams.get('token') || '', { peek })) });
+      return;
+    }
+    if (url.pathname === '/api/weblogin/passport-proxy' && (request.method === 'POST' || request.method === 'GET')) {
+      const input = request.method === 'POST' ? await readBody(request) : {};
+      const target = String(input.url || url.searchParams.get('url') || '');
+      if (!/^https:\/\/([a-z0-9-]+\.)?qishui\.com\//.test(target)) { sendJson(response, 400, { ok: false, error: 'bad target' }); return; }
+      const method = String(input.method || (request.method === 'GET' ? 'GET' : 'POST')).toUpperCase();
+      const body = typeof input.body === 'string' ? input.body : null;
+      const extraHeaders = input.headers && typeof input.headers === 'object' ? input.headers : {};
+      try {
+        const headers = { ...extraHeaders };
+        for (const k of ['cookie', 'user-agent', 'host', 'content-length', 'origin', 'referer']) delete headers[k];
+        if (method === 'POST' && body != null && !headers['content-type']) headers['content-type'] = 'application/x-www-form-urlencoded';
+        const res2 = await fetch(target, { method, headers, body: method === 'POST' ? body : undefined, redirect: 'manual' });
+        const text = await res2.text();
+        sendJson(response, 200, { ok: true, status: res2.status, body: text, responseURL: res2.url || target, setCookie: res2.headers.getSetCookie ? res2.headers.getSetCookie() : [] });
+      } catch (error) {
+        sendJson(response, 200, { ok: false, error: error.message });
+      }
+      return;
+    }
+    if (route === 'POST /api/weblogin/driver-log') {
+      const input = await readBody(request);
+      driverLog.push({ at: Date.now(), msg: String(input.msg || '').slice(0, 500) });
+      if (driverLog.length > 50) driverLog.shift();
+      sendJson(response, 200, { ok: true });
+      return;
+    }
+    if (route === 'GET /api/weblogin/driver-log') {
+      sendJson(response, 200, { ok: true, log: driverLog });
       return;
     }
     if (route === 'POST /api/weblogin/poll-result') {
@@ -4002,6 +4200,7 @@ const staticFiles = (() => {
     get 'style.css'() { return load('style.css'); },
     get 'manifest.webmanifest'() { return load('manifest.webmanifest'); },
     get 'qr-signer.html'() { return load('qr-signer.html'); },
+    get 'qr-driver.html'() { return load('qr-driver.html'); },
     get 'desktop-lyrics.html'() { return load('desktop-lyrics.html'); },
     get 'obs.html'() { return load('obs.html'); },
     get 'obs-stage.html'() { return load('obs-stage.html'); },
@@ -4059,3 +4258,8 @@ server.on('listening', () => {
 });
 
 server.listen(PORT, HOST);
+
+
+
+
+

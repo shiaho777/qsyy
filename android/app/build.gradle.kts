@@ -40,7 +40,7 @@ tasks.register<Copy>("syncQsyyRuntime") {
         }
     }
     from(rootProject.file("../app/standalone")) {
-        include("server.mjs", "platform.mjs", "ttnet-helper.mjs", "qr-login.mjs", "cookies.mjs", "lyrics.mjs", "net-guard.mjs", "zip.mjs", "qr-encode.mjs", "player-control.mjs", "ttml-db.mjs", "lyric-api.mjs", "chorus.mjs", "public/**")
+        include("server.mjs", "platform.mjs", "ttnet-helper.mjs", "qr-login.mjs", "cookies.mjs", "lyrics.mjs", "net-guard.mjs", "zip.mjs", "qr-encode.mjs", "player-control.mjs", "ttml-db.mjs", "lyric-api.mjs", "chorus.mjs", "discover.mjs", "public/**")
         exclude("device.json", "web-session.json")
         into("standalone")
     }

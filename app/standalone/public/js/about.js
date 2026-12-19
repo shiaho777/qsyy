@@ -207,6 +207,8 @@ setInterval(loadStats, 10 * 60 * 1000);
     backdrop?.classList.toggle('show', open);
   };
   if ($('sidebar-toggle')) $('sidebar-toggle').onclick = () => setDrawer(!sidebar?.classList.contains('open'));
+  if ($('nav-recommend')) $('nav-recommend').onclick = () => { setDrawer(false); openRecommend(); };
+  if ($('nav-listening')) $('nav-listening').onclick = () => { setDrawer(false); openListeningMode(); };
   if (backdrop) backdrop.onclick = () => setDrawer(false);
   // picking a playlist closes the drawer (openPlaylist is delegated further up)
   if ($('playlists')) $('playlists').addEventListener('click', () => setDrawer(false));
@@ -436,9 +438,9 @@ setInterval(loadStats, 10 * 60 * 1000);
     loadStats();
     loadAppVersion().then(v => initUpdateNotices(v));
     loadMe().catch(() => {});
-    // 首页是汽水歌单,成员来自歌单接口。缓存库是同一套界面的另一种打开方式,
-    // 不在启动时新建,也不用磁盘文件代替歌单。
-    try { await loadPlaylists(true); } catch (_) {}
+    // 首页是官方推荐流，和汽水一样先出推荐；歌单/缓存库仍从侧栏进入。
+    try { await openRecommend(); } catch (_) {}
+    try { await loadPlaylists(true, true, false); } catch (_) {}
     if (!state.current) {
       const r = await fetch('/api/store/sets').then(x => x.json()).catch(() => null);
       const sets = r?.sets || [];
