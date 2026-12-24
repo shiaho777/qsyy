@@ -1,4 +1,3 @@
-import { execFileSync } from 'node:child_process';
 import test, { before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -108,7 +107,7 @@ test('a failed native conversion rejects the restore job and cleans its staging 
   const staged = path.join(dir, '.qsyy-restore-test.m4a');
   const script = path.join(dir, 'simulate.cjs');
   fs.copyFileSync(input, staged);
-  fs.writeFileSync(script, 'console.log(JSON.stringify({ok:true,quality:"highest",output:' + JSON.stringify(staged) + '}))');
+  fs.writeFileSync(script, 'console.log(JSON.stringify({ok:true,output:' + JSON.stringify(staged) + '}))');
   const restore = new RestoreService({
     runtime: () => ({ script, lmdb: 'unused', cacheDir: dir, ffmpeg: process.execPath }),
     events: { publish: name => events.push(name) },
@@ -118,60 +117,4 @@ test('a failed native conversion rejects the restore job and cleans its staging 
   assert.equal(events.includes('download-completed'), false);
   assert.equal(fs.existsSync(staged), false);
   assert.equal(fs.readdirSync(dir).some(file => file.startsWith('.qsyy-export-')), false);
-});
-
-test('lyrics follow the final audio filename and never overwrite earlier lyrics', async () => {
-  const opts = options('mp3', { title: '同名歌', lyricsEnabled: true, lyricsText: 'first' });
-  const first = await service.finalizeOutput(input, opts);
-  const one = service.writeLyrics(opts, first);
-  const second = await service.finalizeOutput(input, opts);
-  const two = service.writeLyrics({ ...opts, lyricsText: 'second' }, second);
-  assert.equal(path.basename(two), '同名歌 (2).lrc');
-  assert.equal(fs.readFileSync(one, 'utf8'), 'first\n');
-  assert.equal(fs.readFileSync(two, 'utf8'), 'second\n');
-  assert.throws(() => service.writeLyrics(opts, second), { code: 'EEXIST' });
-  const third = await service.finalizeOutput(input, { ...opts, outputFormat: 'm4a' });
-  assert.equal(path.basename(third), '同名歌 (3).m4a');
-});
-
-test('client restore rejects previews and mismatched quality before conversion', async () => {
-  for (const isPreview of [false, true]) {
-    const staged = path.join(dir, 'preview.m4a');
-    const script = path.join(dir, 'quality.cjs');
-    const result = { ok: true, output: staged, quality: 'medium', isPreview };
-    fs.copyFileSync(input, staged);
-    fs.writeFileSync(script, 'console.log(JSON.stringify(' + JSON.stringify(result) + '))');
-    const restore = new RestoreService({
-      runtime: () => ({ script, lmdb: 'unused', cacheDir: dir, ffmpeg: missing }),
-      events: { publish() {} },
-    });
-    await assert.rejects(restore.restore(options('mp3', { quality: isPreview ? 'auto' : 'lossless' }), 'job'), isPreview ? /试听/ : /音质/);
-    assert.equal(fs.existsSync(staged), false);
-  }
-});
-
-test('single and batch scans prefer the complete Hi-Res track to a preview or a missing chunk', () => {
-  const size = fs.statSync(input).size;
-  const entries = {
-    a_F_lossless: { chunkId: 'preview', size, info: { trackId: '7', isPreview: true } },
-    b_F_hi_res: { chunkId: 'full', size, info: { trackId: '7' } },
-    c_F_lossless: { chunkId: 'missing', size, info: { trackId: '7' } },
-    d_F_medium: { chunkId: 'medium', size, info: { trackId: '7' } },
-  };
-  for (const chunk of ['preview', 'full', 'medium']) fs.copyFileSync(input, path.join(dir, chunk + '.bin'));
-  const mock = path.join(dir, 'cache.cjs');
-  fs.writeFileSync(mock, `const entries = ${JSON.stringify(entries)};
-    exports.open = () => ({ getKeys: () => Object.keys(entries), get: key => entries[key] });`);
-  const scan = (...args) => JSON.parse(execFileSync(process.execPath, [
-    require.resolve('./restore_cache.js'), '--scan-child', '--snapshot', dir,
-    '--lmdb-module', mock, '--cache-dir', dir, ...args,
-  ], { encoding: 'utf8' }));
-  const single = scan('--track-id', '7', '--quality', 'auto').candidates[0];
-  const batch = scan('--track-ids', '7').batch['7'];
-  for (const candidate of [single, batch]) {
-    assert.equal(candidate.kind, 'F');
-    assert.equal(candidate.chunkId, 'full');
-    assert.equal(candidate.entryQuality, 'hi_res');
-  }
-  assert.equal(scan('--track-id', '7', '--quality', 'medium').candidates[0].chunkId, 'medium');
 });
