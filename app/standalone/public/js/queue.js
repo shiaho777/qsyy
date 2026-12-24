@@ -22,13 +22,14 @@ function resetRounds() {
   nextRound = null;
 }
 
-function setQueue(list, index, context) {
+function setQueue(list, index, context, feedMode = state.feedMode || '') {
   resetRounds();
   originalQueue = state.shuffle ? list : null;
   state.queue = state.shuffle ? shuffledQueue(list, index) : list;
   state.queueIndex = state.shuffle ? 0 : index;
   state.queueContext = context || (state.storeView ? `store:${state.storeView.name}` : 'playlist');
-  state.queueSourceId = state.current?.id;
+  state.queueFeedMode = state.queueContext === 'recommend' ? feedMode : '';
+  state.queueSourceId = state.queueContext === 'recommend' ? `recommend:${feedMode}` : state.current?.id;
   startCurrent(true);
 }
 
@@ -121,6 +122,8 @@ function persistQueue() {
       playlistId: state.queueSourceId,
       trackId: state.queue[state.queueIndex]?.id,
       context: state.queueContext || 'playlist',
+      feedMode: state.queueFeedMode,
+      tracks: state.queueContext === 'recommend' ? state.queue : undefined,
       ids: state.queue.map(t => t.id),
       originalIds: originalQueue?.map(t => t.id),
       index: state.queueIndex,
@@ -152,7 +155,9 @@ async function restoreQueue() {
   const source = store ? saved.context : saved.playlistId;
   if (!source) return;
   let tracks;
-  if (state.current?.id === source) {
+  if (saved.context === 'recommend') {
+    tracks = Array.isArray(saved.tracks) ? saved.tracks : [];
+  } else if (state.current?.id === source) {
     const cur = state.current;
     const loaded = new Set(cur.tracks.map(t => t.id));
     if (saved.ids.some(id => !loaded.has(String(id))) && !await loadAllTracks(cur)) return;
@@ -180,7 +185,8 @@ async function restoreQueue() {
   state.queue = queue;
   state.queueIndex = index;
   state.queueSourceId = source;
-  state.queueContext = store ? source : 'playlist';
+  state.queueContext = saved.context === 'recommend' ? 'recommend' : store ? source : 'playlist';
+  state.queueFeedMode = saved.feedMode || '';
   const resume = last?.playlistId === source && String(last.trackId) === trackId;
   const position = Number(last?.position);
   startCurrent(false, resume && Number.isFinite(position) && position > 0 ? position : 0);

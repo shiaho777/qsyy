@@ -125,6 +125,32 @@ test('a slow restore never replaces a newly selected track', async () => {
   assert.equal(ctx.state.queue[0].id, 'manual');
 });
 
+test('recommendation queues restore their original tracks without playlist requests', async () => {
+  const ctx = harness(() => { throw new Error('unexpected playlist request'); });
+  ctx.ls.set('queue', { playlistId: 'recommend:fresh', context: 'recommend', ids: ['5'], trackId: '5', tracks: [{ id: '5', name: '推荐曲目' }] });
+  ctx.ls.set('lastTrack', { playlistId: 'recommend:fresh', trackId: '5', position: 12 });
+  const starts = [];
+  ctx.startCurrent = (...args) => starts.push(args);
+  await ctx.restoreQueue();
+  assert.deepEqual(starts, [[false, 12]]);
+  assert.equal(ctx.state.queueContext, 'recommend');
+  assert.equal(ctx.state.queue[0].name, '推荐曲目');
+});
+
+test('boot restoration cannot restart the same track selected during loading', async () => {
+  let finish;
+  const ctx = harness(() => new Promise(resolve => { finish = resolve; }));
+  ctx.ls.set('queue', { playlistId: '2', context: 'playlist', ids: ['1'], trackId: '1' });
+  let starts = 0;
+  ctx.startCurrent = () => { starts++; };
+  const pending = ctx.restoreQueue();
+  ctx.state.queue = [{ id: '1' }];
+  finish(page(1, 1));
+  await pending;
+  assert.equal(starts, 0);
+  assert.equal(ctx.state.queue[0].id, '1');
+});
+
 test('a removed current track cannot transfer its time to a different song', async () => {
   const ctx = harness(() => page(2, 2));
   ctx.ls.set('queue', { playlistId: '2', ids: ['1', '2'], index: 0 });

@@ -218,6 +218,232 @@ function isFullCache(t) {
   return Boolean((t.storeSrc && !t.preview) || (client?.ready && !client.isPreview) || (store?.complete && !store.preview));
 }
 
+// ------------------------------------------------------------------ 推荐（官方 song-tab feed）
+
+function feedCard(t, i) {
+  const colors = (t.colors?.length ? t.colors : ['3b4245', '171b1c']).slice(0, 2)
+    .map(color => /^[0-9a-f]{6}$/i.test(color) ? `#${color}` : '#171b1c');
+  const el = document.createElement('div');
+  el.className = 'feed-card' + (i === 0 ? ' featured' : '');
+  el.style.setProperty('--c1', colors[0]);
+  el.style.setProperty('--c2', colors[1] || colors[0]);
+  el.dataset.id = t.id;
+  const cover = trackCoverUrl(t, 300);
+  el.innerHTML = `
+    <div class="feed-art">${cover
+      ? `<img loading="lazy" src="${esc(cover)}" alt="">`
+      : `<span class="feed-art-fallback">${esc([...String(t.name || '歌')][0])}</span>`}
+      <button class="feed-play" title="播放">${ICONS.playRow}</button>
+    </div>
+    <div class="feed-name">${esc(t.name)}</div>
+    <div class="feed-sub">${esc((t.artists || []).join(' / '))}</div>`;
+  el.querySelector('.feed-play').onclick = e => { e.stopPropagation(); playFeedTrack(t); };
+  el.onclick = () => playFeedTrack(t);
+  armImgs(el);
+  return el;
+}
+
+function renderFeed() {
+  const hero = $('hero');
+  if (!hero) return;
+  const modeName = state.feedMode
+    ? (state.sceneModes.find(m => m.queue === state.feedMode)?.name
+      || LISTENING_TOP2.find(m => m.queue === state.feedMode)?.name
+      || '听歌模式')
+    : '';
+  hero.innerHTML = `
+    <div class="feed-hero-info">
+      <div class="hero-kicker">${state.feedMode ? `SCENE · 官方场景` : 'FOR YOU · 官方推荐'}</div>
+      <div class="hero-title">${esc(modeName || '推荐')}</div>
+      <div class="hero-sub">${esc(state.feedMode ? `${modeName} · 为你匹配的专属歌单` : '每日为你精选 · 汽水音乐')}</div>
+      <div class="hero-actions">
+        <button id="feed-play-all" class="btn primary">▶ 播放全部</button>
+        <button id="feed-refresh" class="btn ghost">↻ 换一批</button>
+        ${state.feedMode ? '<button id="feed-back" class="btn ghost">← 返回听歌模式</button>' : ''}
+      </div>
+    </div>`;
+  const grid = $('feed-grid');
+  if (!grid) return;
+  grid.innerHTML = '';
+  if (!state.feed.length) {
+    grid.innerHTML = `<div class="empty">${ICONS.warn}<br>暂时没有推荐内容</div>`;
+  }
+  const frag = document.createDocumentFragment();
+  state.feed.forEach((t, i) => frag.appendChild(feedCard(t, i)));
+  grid.appendChild(frag);
+  if ($('feed-play-all')) $('feed-play-all').onclick = () => {
+    if (!state.feed.length) return;
+    setQueue(state.feed.slice(), 0, 'recommend');
+  };
+  if ($('feed-refresh')) $('feed-refresh').onclick = () => loadFeed(true);
+  if ($('feed-back')) $('feed-back').onclick = () => openListeningMode();
+}
+
+function playFeedTrack(t) {
+  const list = state.feed.slice();
+  const idx = list.findIndex(x => x.id === t.id);
+  if (idx < 0) return;
+  setQueue(list, idx, 'recommend');
+}
+
+let feedPending = null;
+let feedPendingMode = '';
+async function loadFeed(fresh = false) {
+  const mode = state.feedMode;
+  const valid = () => state.mainMode === 'recommend' && state.feedMode === mode;
+  while (feedPending) {
+    const shared = feedPendingMode === mode;
+    await feedPending;
+    if (shared || !valid()) return;
+  }
+  feedPendingMode = mode;
+  const pending = (async () => {
+    state.feedLoading = true;
+    const grid = $('feed-grid');
+    if (grid && !state.feed.length) grid.innerHTML = '<div class="feed-loading">正在加载推荐…</div>';
+    try {
+      const search = new URLSearchParams({ feedType: state.feedType, mode });
+      if (fresh) search.set('fresh', '1');
+      const data = await api(`/api/feed?${search}`);
+      if (!valid()) return;
+      state.feed = (data?.items || []).map(t => ({
+        id: String(t.id), name: t.name || '', artists: t.artists || [], album: t.album || '',
+        duration: Number(t.duration) || 0, cover: t.cover, colors: t.colors || [],
+        vip: Boolean(t.vip), qualities: t.qualities || [], lyric: Boolean(t.lyric),
+      }));
+      renderFeed();
+    } catch (e) {
+      if (!valid()) return;
+      state.feed = [];
+      if (grid) grid.innerHTML = `<div class="empty">${ICONS.warn}<br>推荐加载失败:${esc(e.message)}<br><button id="feed-retry" class="btn ghost">重试</button></div>`;
+      if ($('feed-retry')) $('feed-retry').onclick = () => loadFeed(true);
+    } finally {
+      state.feedLoading = false;
+      feedPending = null;
+    }
+  })();
+  feedPending = pending;
+  await pending;
+}
+
+async function openRecommend() {
+  setMainMode('recommend');
+  document.querySelectorAll('#playlists .pl-item, #stores .pl-item').forEach(el => el.classList.remove('active'));
+  const main = document.querySelector('.main');
+  if (main) main.scrollTop = 0;
+  if (state.feedMode) state.feed = [];
+  state.feedMode = '';
+  if (!state.feed.length) await loadFeed();
+  else renderFeed();
+}
+
+// ------------------------------------------------------------------ 听歌模式（对齐官方 SceneMode 页）
+
+const SCENE_FALLBACK = [
+  { id: 4, queue: 'scene_mode_emo', name: '深夜 EMO' },
+  { id: 8, queue: 'scene_mode_bedtime', name: '助眠模式' },
+  { id: 7, queue: 'scene_mode_dj', name: 'DJ模式' },
+  { id: 2, queue: 'scene_mode_sport', name: '动感健身' },
+  { id: 3, queue: 'scene_mode_chill', name: 'Chill 放松' },
+  { id: 5, queue: 'scene_mode_happy', name: '快乐时光' },
+  { id: 6, queue: 'scene_mode_focus', name: '专注模式' },
+  { id: 12, queue: 'scene_mode_chinese_style', name: '国风' },
+];
+
+async function loadSceneModes() {
+  if (state.sceneModes.length) return;
+  try {
+    const r = await api('/api/feed-modes');
+    state.sceneModes = Array.isArray(r?.modes) && r.modes.length ? r.modes : SCENE_FALLBACK;
+  } catch (_) {
+    state.sceneModes = SCENE_FALLBACK;
+  }
+}
+
+// 官方 FeedModeTop2：两张大横卡，固定在前。
+const LISTENING_TOP2 = [
+  { queue: 'familiar', name: '熟悉模式', desc: '越听越懂你' },
+  { queue: 'fresh', name: '新鲜模式', desc: '探索新歌新风格' },
+];
+
+// 常用模式大卡（官方 FeedModeTop2）：名称 + 副标题，点击进入对应推荐流。
+function topModeCard(m) {
+  const el = document.createElement('button');
+  el.type = 'button';
+  el.className = 'top-mode-card';
+  el.innerHTML = `
+    <div class="top-mode-title">${esc(m.name || '')}</div>
+    <div class="top-mode-desc">${esc(m.desc || '')}</div>`;
+  el.onclick = () => openSceneFeed(m.queue);
+  return el;
+}
+
+// 场景模式图标卡（官方 SceneModeItem）：白色剪影图标 + 名称。
+function sceneIconCard(m) {
+  const el = document.createElement('button');
+  el.type = 'button';
+  el.className = 'scene-icon-card';
+  const icon = m.icon ? `/api/cover?url=${encodeURIComponent(m.icon)}` : '';
+  el.innerHTML = `
+    ${icon ? `<img class="scene-icon" loading="lazy" src="${esc(icon)}" alt="">` : '<span class="scene-icon-fallback"></span>'}
+    <span class="scene-icon-name">${esc(m.name || '')}</span>`;
+  el.onclick = () => openSceneFeed(m.queue);
+  armImgs(el);
+  return el;
+}
+
+function renderListeningGrid() {
+  setMainMode('listening');
+  document.querySelectorAll('#playlists .pl-item, #stores .pl-item').forEach(el => el.classList.remove('active'));
+  const main = document.querySelector('.main');
+  if (main) main.scrollTop = 0;
+  const hero = $('hero');
+  if (hero) hero.innerHTML = `
+    <div class="feed-hero-info">
+      <div class="hero-kicker">LISTENING · 听歌模式</div>
+      <div class="hero-title">听歌模式</div>
+      <div class="hero-sub">常用模式直达 · 下方探索更多玩法</div>
+    </div>`;
+  const grid = $('listening-grid');
+  if (!grid) return;
+  grid.innerHTML = '';
+  const cap1 = document.createElement('div');
+  cap1.className = 'grid-caption';
+  cap1.textContent = '常用模式';
+  grid.appendChild(cap1);
+  const tops = document.createElement('div');
+  tops.className = 'top-mode-grid';
+  LISTENING_TOP2.forEach(m => tops.appendChild(topModeCard(m)));
+  grid.appendChild(tops);
+  const cap2 = document.createElement('div');
+  cap2.className = 'grid-caption';
+  cap2.textContent = '探索更多新模式';
+  grid.appendChild(cap2);
+  const sceneGrid = document.createElement('div');
+  sceneGrid.className = 'scene-icon-grid';
+  (state.sceneModes || []).forEach(m => sceneGrid.appendChild(sceneIconCard(m)));
+  grid.appendChild(sceneGrid);
+  const feedGrid = $('feed-grid');
+  if (feedGrid) feedGrid.innerHTML = '';
+}
+
+async function openListeningMode() {
+  setMainMode('listening');
+  await loadSceneModes();
+  if (state.mainMode === 'listening') renderListeningGrid();
+}
+
+async function openSceneFeed(queue) {
+  if (!queue) return;
+  setMainMode('recommend');
+  state.feedMode = queue;
+  state.feed = [];
+  renderFeed();
+  await loadFeed(true);
+}
+
+// ------------------------------------------------------------------ rendering (incremental)
+
 async function playlistPage(cur, fresh = false) {
   const search = new URLSearchParams({ playlist_id: cur.id, cursor: cur.cursor, count: 100 });
   if (fresh) search.set('fresh', '1');

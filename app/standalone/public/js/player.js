@@ -510,7 +510,25 @@ function pauseCurrent() {
 
 function playNextIndex(step) {
   if (!state.queue.length) return;
-  if (!advanceQueue(step)) { pauseCurrent(); return; }
+  if (!advanceQueue(step)) {
+    if (step > 0 && state.queueContext === 'recommend') {
+      const queue = state.queue;
+      const mode = state.queueFeedMode || '';
+      const signal = retryController?.signal;
+      const search = new URLSearchParams({ feedType: 1, mode, fresh: '1' });
+      api(`/api/feed?${search}`).then(data => {
+        if (state.queue !== queue || signal?.aborted) return;
+        if (!data.items?.length) { pauseCurrent(); return; }
+        setQueue(data.items, 0, 'recommend', mode);
+      }).catch(() => {
+        if (state.queue === queue && !signal?.aborted) {
+          pauseCurrent();
+          toast('推荐暂时无法续播，请稍后重试', 'err');
+        }
+      });
+    } else pauseCurrent();
+    return;
+  }
   startCurrent();
 }
 
@@ -2044,7 +2062,7 @@ if ($('sort-select')) {
   let dragOverEl = null;
   tracksEl.addEventListener('dragstart', e => {
     const row = e.target.closest('.track');
-    if (!row || state.filtered || state.current?.search?.group || state.selection) { e.preventDefault(); return; }
+    if (!row || state.filtered || state.current?.search?.group || state.selection || state.mainMode === 'recommend') { e.preventDefault(); return; }
     dragId = row.dataset.id;
     e.dataTransfer.effectAllowed = 'move';
     try { e.dataTransfer.setData('text/plain', dragId); } catch (_) {}
@@ -2059,7 +2077,7 @@ if ($('sort-select')) {
     dragOverEl = null;
   });
   tracksEl.addEventListener('dragover', e => {
-    if (!dragId || state.filtered) return;
+    if (!dragId || state.filtered || state.mainMode === 'recommend') return;
     e.preventDefault();
     e.dataTransfer.dropEffect = 'move';
     const row = e.target.closest('.track');
@@ -2070,7 +2088,7 @@ if ($('sort-select')) {
     row.classList.add(e.clientY < rect.top + rect.height / 2 ? 'drop-above' : 'drop-below');
   });
   tracksEl.addEventListener('drop', e => {
-    if (!dragId || state.filtered) return;
+    if (!dragId || state.filtered || state.mainMode === 'recommend') return;
     e.preventDefault();
     const row = e.target.closest('.track');
     if (!row || row.dataset.id === dragId) return;
@@ -2093,7 +2111,7 @@ if ($('sort-select')) {
 })();
 
 const sentinelObserver = new IntersectionObserver(entries => {
-  if (entries.some(en => en.isIntersecting) && !state.filtered) loadMore();
+  if (entries.some(en => en.isIntersecting) && !state.filtered && state.mainMode !== 'recommend') loadMore();
 }, { rootMargin: '500px' });
 sentinelObserver.observe($('sentinel'));
 
@@ -2107,4 +2125,3 @@ function updateFootHint() {
   const mode = state.onlineAvailable ? '未缓存直接在线播放' : '未缓存需在汽水播放或扫码解锁';
   meta.title = footCacheText ? `${mode} · ${footCacheText}` : mode;
 }
-

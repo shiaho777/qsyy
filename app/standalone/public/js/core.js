@@ -44,6 +44,12 @@ const state = {
   effectOn: false,
   storeView: null,                 // 当前打开的缓存库视图 { name } | null(歌单视图)
   storeSets: [], storeActive: '', storeTracks: [],
+  mainMode: 'playlist',            // 'playlist' | 'recommend' | 'scene' | 'listening'
+  feed: [],                        // 推荐流曲目（与官方歌单曲目同结构，可直接入队播放）
+  feedType: 1,                     // 官方推荐流 tab：1=推荐
+  feedMode: '',                    // 场景模式 sub_queue_type（''=官方默认推荐）
+  sceneModes: [],                  // 场景模式目录 [{ id, queue, name, icon }]
+  feedLoading: false,
 };
 
 const audio = $('audio');
@@ -130,4 +136,3 @@ function coverUrl(info, size = 220) {
 function trackCoverUrl(t, size = 220) {
   return t?.coverLocal || (t?.cover ? coverUrl(t.cover, size) : '');
 }
-

@@ -30,6 +30,10 @@
     <div class="brand"><img src="/icons/favicon.svg" alt=""><div><div class="b-name">qsyy</div><div class="b-tag">汽水收藏播放器</div></div></div>
     <button class="quick-find" data-commands><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><circle cx="10" cy="10" r="6.8"/><path d="m15 15 5.5 5.5"/></svg>快速查找<kbd>⌘ / Ctrl K</kbd></button>
     <div id="user" class="user"></div>
+    <nav class="nav-main">
+      <button type="button" id="nav-recommend" class="nav-main-item"><span class="nav-ic" aria-hidden="true">✦</span><span>推荐</span></button>
+      <button type="button" id="nav-listening" class="nav-main-item"><span class="nav-ic" aria-hidden="true">◉</span><span>听歌模式</span></button>
+    </nav>
     <div class="nav-caption">我的歌单 <button id="refresh" class="cap-btn" type="button" title="同步汽水歌单，保留本地排序">同步</button><button id="export-btn" class="cap-btn" type="button" title="导出歌单为 ZIP 包">导出</button></div>
     <nav id="playlists" class="playlists"></nav>
     <div class="nav-caption">我的缓存 <button id="space-open" class="cap-btn" type="button" aria-label="查看缓存空间">空间</button><button id="store-add-btn" class="cap-btn" type="button" title="新建、导入或同步" aria-label="添加缓存库">＋</button></div>
@@ -61,6 +65,8 @@
 
   <main class="main">
     <div id="hero" class="hero"></div>
+    <div id="listening-grid" class="listening-grid"></div>
+    <div id="feed-grid" class="feed-grid"></div>
     <div class="toolbar">
       <div class="search-tools">
         <div class="search-wrap">
