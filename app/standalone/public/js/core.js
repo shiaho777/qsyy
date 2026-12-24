@@ -17,24 +17,23 @@ const ls = {
       return JSON.parse(v);
     } catch (_) { return d; }
   },
-  set: (k, v) => { try { localStorage.setItem('qsyy-' + k, JSON.stringify(v)); return true; } catch (_) { return false; } },
+  set: (k, v) => { try { localStorage.setItem('qsyy-' + k, JSON.stringify(v)); } catch (_) {} },
 };
 
 const state = {
   me: null,
   playlists: [],
   current: null,          // { id, title, cover, count, tracks, cursor, hasMore, loading, rendered }
-  filtered: null,
+  filtered: null,         // search-filtered subset view
   queue: [],
   queueIndex: -1,
-  queueSourceId: '',
   queueContext: '',            // 播放来源上下文 'playlist' | 'store:<名>';行高亮门控用
   shuffle: ls.get('shuffle', false),
   repeat: ls.get('repeat', 'off'),   // off | all | one
   cacheStatus: new Map(),
   fmt: ls.get('fmt', 'source'),
-  quality: ls.get('quality', 'auto'),
-  volume: Math.max(0, Math.min(1, Number(ls.get('volume', 0.9)) || 0)),
+  quality: ls.get('quality', 'highest'),
+  volume: ls.get('volume', 0.9),
   batchActive: false,
   onlineAvailable: false,   // 客户端会话(ttnet)或网页会话任一可用
   shell: '',                // 'electron' = 桌面壳(有系统目录选择器) | '' = 浏览器
@@ -44,12 +43,6 @@ const state = {
   effectOn: false,
   storeView: null,                 // 当前打开的缓存库视图 { name } | null(歌单视图)
   storeSets: [], storeActive: '', storeTracks: [],
-  mainMode: 'playlist',            // 'playlist' | 'recommend' | 'scene' | 'listening'
-  feed: [],                        // 推荐流曲目（与官方歌单曲目同结构，可直接入队播放）
-  feedType: 1,                     // 官方推荐流 tab：1=推荐
-  feedMode: '',                    // 场景模式 sub_queue_type（''=官方默认推荐）
-  sceneModes: [],                  // 场景模式目录 [{ id, queue, name, icon }]
-  feedLoading: false,
 };
 
 const audio = $('audio');
@@ -71,20 +64,15 @@ const ICONS = {
   playRow: '<svg class="ic solid" viewBox="0 0 24 24"><path d="M8 5.5v13l10-6.5z"/></svg>',
 };
 function setVolIcon() {
-  $('p-vol-icon').title = state.volume === 0 ? '取消静音' : '静音';
-  $('p-vol-icon').setAttribute('aria-pressed', String(state.volume === 0));
   $('p-vol-icon').innerHTML = state.volume === 0 ? ICONS.volMute
     : state.volume < 0.5 ? ICONS.volLow : ICONS.volHigh;
 }
 
 function toast(message, kind = '') {
-  const host = $('toasts');
-  if (host.lastElementChild?.textContent === message && !host.lastElementChild.classList.contains('out')) return;
-  while (host.childElementCount >= 3) host.firstElementChild.remove();
   const el = document.createElement('div');
   el.className = `toast ${kind}`;
   el.textContent = message;
-  host.appendChild(el);
+  $('toasts').appendChild(el);
   setTimeout(() => el.classList.add('out'), 3200);
   setTimeout(() => el.remove(), 3620);
 }
@@ -98,14 +86,6 @@ function esc(s) {
 }
 
 // 图片淡入:等真正解码完成再显形(complete 对已缓存/空 src 也成立,占位底色照常显示)
-const recordIcon = '/icons/record.svg';
-document.addEventListener('error', event => {
-  const img = event.target;
-  if (!(img instanceof HTMLImageElement) || !img.matches('img.cover, .directory-item img, .hero-cover, .pl-item img, #np-cover')) return;
-  if (img.getAttribute('src') !== recordIcon) img.src = recordIcon;
-  img.classList.add('loaded');
-}, true);
-
 function armImg(img) {
   if (!img) return;
   if (img.complete) { img.classList.add('loaded'); return; }
@@ -136,3 +116,4 @@ function coverUrl(info, size = 220) {
 function trackCoverUrl(t, size = 220) {
   return t?.coverLocal || (t?.cover ? coverUrl(t.cover, size) : '');
 }
+
