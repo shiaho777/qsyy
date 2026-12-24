@@ -26,7 +26,7 @@
       "package.json"
     ],
     "extraResources": [
-      { "from": "../app", "to": "app", "filter": ["**/*", "!bridge/node_modules/lmdb/**/build/Release/*.pdb", "!bridge/node_modules/@ffmpeg/core/dist/esm/**", "!debug/**", "!standalone/device.json", "!standalone/web-session.json"] }
+      { "from": "../app", "to": "app", "filter": ["**/*", "!bridge/node_modules/lmdb/**/build/Release/*.pdb"] }
     ],
     "mac": {
       "icon": "assets/icon.icns",

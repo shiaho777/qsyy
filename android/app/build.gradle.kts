@@ -34,18 +34,14 @@ tasks.register("fetchLibnode") {
 
 tasks.register<Copy>("syncQsyyRuntime") {
     into(qsyyAssets.map { it.dir("qsyy-app") })
-    doFirst {
-        check(rootProject.file("../app/bridge/node_modules/@ffmpeg/core/dist/umd/ffmpeg-core.wasm").isFile) {
-            "请先在仓库根目录运行 npm ci --prefix app/bridge"
-        }
-    }
     from(rootProject.file("../app/standalone")) {
-        include("server.mjs", "platform.mjs", "ttnet-helper.mjs", "qr-login.mjs", "cookies.mjs", "lyrics.mjs", "net-guard.mjs", "zip.mjs", "qr-encode.mjs", "player-control.mjs", "ttml-db.mjs", "lyric-api.mjs", "chorus.mjs", "public/**")
+        include("server.mjs", "platform.mjs", "ttnet-helper.mjs", "qr-login.mjs", "cookies.mjs", "lyrics.mjs", "zip.mjs", "qr-encode.mjs", "public/**")
         exclude("device.json", "web-session.json")
         into("standalone")
     }
     from(rootProject.file("../app/bridge")) {
-        include("restore_cache.js", "lib/**", "node_modules/@ffmpeg/core/package.json", "node_modules/@ffmpeg/core/dist/umd/**")
+        include("restore_cache.js", "lib/**")
+        exclude("**/node_modules/**")
         into("bridge")
     }
     from("src/main/qsyy-boot") {
