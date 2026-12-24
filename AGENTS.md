@@ -67,7 +67,7 @@ Issue(建或复用)→ 分支(自 main)→ 提交 → push → PR(base=main,body
 4. **发布产物**(tag `vX.Y.Z` 触发三端矩阵构建):
    | 端 | 产物 | 构建机 |
    |----|------|--------|
-   | macOS | `qsyy-X.Y.Z-arm64.dmg` + zip(arm64/x64) | `macos-14` |
+   | macOS | `qsyy-X.Y.Z-arm64.dmg` + zip(arm64/x64) | `macos-15` |
    | Windows | `qsyy-setup-X.Y.Z.exe`(NSIS) | 维护者本机(见踩坑记录) |
    | Android | `qsyy-X.Y.Z.apk`(debug 签名,开箱即装) | `ubuntu-latest` |
    | 容器 | `ghcr.io/shiaho777/qsyy:vX.Y.Z`(扫码在线播放) | `ubuntu-latest`(`docker.yml`,多架构) |

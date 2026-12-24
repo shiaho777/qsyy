@@ -39,7 +39,7 @@ jobs:
           } >> "$GITHUB_OUTPUT"
 
   desktop-mac:
-    runs-on: macos-14
+    runs-on: macos-15
     needs: changelog
     timeout-minutes: 60
     env:
@@ -69,8 +69,19 @@ jobs:
 
       - name: Install dependencies
         run: |
-          npm install --prefix app/bridge --no-audit --no-fund
-          npm install --prefix desktop --no-audit --no-fund
+          npm ci --prefix app/bridge --no-audit --no-fund
+          npm ci --prefix desktop --no-audit --no-fund
+
+      - name: Include native cache modules for Intel Macs
+        run: |
+          intel="$(mktemp -d)"
+          cp app/bridge/package{,-lock}.json "$intel/"
+          npm ci --prefix "$intel" --cpu=x64 --ignore-scripts --no-audit --no-fund
+          cp -R "$intel/node_modules/@lmdb/lmdb-darwin-x64" app/bridge/node_modules/@lmdb/
+          cp -R "$intel/node_modules/@msgpackr-extract/msgpackr-extract-darwin-x64" app/bridge/node_modules/@msgpackr-extract/
+          for arch in arm64 x64; do
+            test -s "app/bridge/node_modules/@lmdb/lmdb-darwin-$arch/node.napi.node"
+          done
 
       # Helper CHECK traps would otherwise surface as "qsyy quit unexpectedly".
       # Universal, because the arm64 dmg and the x64 zip share extraResources.
