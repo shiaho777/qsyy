@@ -3,11 +3,11 @@
 // pauses. Kept in its own file so the player module does not grow another
 // cross-cutting concern; it uses the shared `audio` / `$` / `toast` globals.
 
-(() => {
+const cancelSleepFade = (() => {
   const button = $('p-sleep-btn');
   const pop = $('sleep-pop');
   const count = $('p-sleep-count');
-  if (!button || !pop || !audio) return;
+  if (!button || !pop || !audio) return () => {};
 
   const FADE_MS = 30000;
   const state = { endsAt: 0, minutes: 0, tick: 0, fade: null, ending: false };
@@ -72,7 +72,7 @@
     if (!state.endsAt) return;
     const from = audio.volume;
     if (audio.paused || from <= 0.001) {
-      audio.pause();
+      pauseCurrent();
       clearTimer({ announce: true, restore: false });
       try { audio.volume = from; } catch (_) {}
       return;
@@ -85,7 +85,7 @@
       try { audio.volume = Math.max(0, fade.from * (1 - progress)); } catch (_) {}
       if (progress >= 1) {
         state.ending = true;
-        audio.pause();
+        pauseCurrent();
         try { audio.volume = fade.from; } catch (_) {}
         state.ending = false;
         state.fade = null;
@@ -140,14 +140,16 @@
 
   // A deliberate play or volume touch after the timer fired means the listener
   // wants to keep listening: cancel the fade instead of fighting the fade loop.
-  audio.addEventListener('play', () => {
+  const cancelFade = () => {
     if (state.fade && !state.ending) clearTimer({ announce: false });
-  });
+  };
+  $('p-play').addEventListener('click', cancelFade, true);
+  $('np-play')?.addEventListener('click', cancelFade, true);
   const volume = $('p-vol');
   if (volume) volume.addEventListener('pointerdown', () => {
     if (state.fade) clearTimer({ announce: false });
   });
 
-  if (state.endsAt) state.tick = setInterval(render, 1000);
   render();
+  return cancelFade;
 })();

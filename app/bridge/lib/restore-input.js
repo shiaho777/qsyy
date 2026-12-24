@@ -12,6 +12,15 @@ function normalizeCacheQuality(value) {
   return ({ standard: 'medium', 'hi-res': 'hi_res', hires: 'hi_res', flac: 'lossless' })[key] || key;
 }
 
+function validateDownloadSource(requested, source) {
+  if (source.isPreview) throw new Error('只有试听片段，无法下载完整歌曲');
+  const actual = normalizeCacheQuality(source.quality);
+  if (requested !== 'auto' && actual !== requested) {
+    throw new Error('没有指定音质的完整缓存，请改选「自动匹配缓存」或先缓存对应音质');
+  }
+  return actual;
+}
+
 function normalizeOutputFormat(value) {
   const key = String(value || '').trim().toLowerCase();
   if (!key) return 'source';
@@ -104,6 +113,7 @@ module.exports = {
   decodeCover,
   friendlyRestoreError,
   normalizeCacheQuality,
+  validateDownloadSource,
   normalizeOutputFormat,
   normalizeRestoreInput,
   requiredText,

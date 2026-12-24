@@ -185,27 +185,31 @@ function ctBuildTheme(palette) {
 const ctRgbStr = ([r, g, b]) => `rgb(${r},${g},${b})`;
 let ctLastUrl = '';
 function applyCoverGlow(url) {
-  if (!url || url === ctLastUrl) return;
+  if (url === ctLastUrl) return;
   ctLastUrl = url;
+  const root = document.documentElement.style;
+  const reset = () => {
+    if (url !== ctLastUrl) return;
+    for (const key of ['--glow', '--th-deep', '--th-mid', '--th-lite', '--accent']) root.removeProperty(key);
+    ctLastUrl = '';
+  };
+  if (!url) return reset();
   const img = new Image();
   img.onload = () => {
+    if (url !== ctLastUrl) return;
     try {
       ctCanvas.width = ctCanvas.height = CT_SIZE;
       const ctx = ctCanvas.getContext('2d', { willReadFrequently: true });
       ctx.imageSmoothingEnabled = true;
       ctx.imageSmoothingQuality = 'high';
       ctx.drawImage(img, 0, 0, CT_SIZE, CT_SIZE);
-      const palette = ctExtractPalette(ctx.getImageData(0, 0, CT_SIZE, CT_SIZE));
-      const theme = ctBuildTheme(palette);
-      if (!theme) return;
-      const rs = document.documentElement.style;
-      rs.setProperty('--glow', theme.glow.join(','));
-      rs.setProperty('--th-deep', ctRgbStr(theme.deep));
-      rs.setProperty('--th-mid', ctRgbStr(theme.mid));
-      rs.setProperty('--th-lite', ctRgbStr(theme.lite));
-      rs.setProperty('--accent', ctRgbStr(theme.accent));
-    } catch (_) {}
+      const theme = ctBuildTheme(ctExtractPalette(ctx.getImageData(0, 0, CT_SIZE, CT_SIZE)));
+      if (!theme) return reset();
+      root.setProperty('--glow', theme.glow.join(','));
+      for (const key of ['deep', 'mid', 'lite']) root.setProperty('--th-' + key, ctRgbStr(theme[key]));
+      root.setProperty('--accent', ctRgbStr(theme.accent));
+    } catch { reset(); }
   };
-  img.onerror = () => { ctLastUrl = ''; };
+  img.onerror = reset;
   img.src = url;
 }

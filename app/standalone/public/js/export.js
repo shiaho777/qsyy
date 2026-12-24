@@ -15,26 +15,6 @@ const exportWizard = {
   exporting: false,
 };
 
-async function fetchPlaylistTracksFull(id) {
-  const all = [];
-  let cursor = '';
-  let guard = 0;
-  while (guard < 60) {
-    guard += 1;
-    const data = await api(`/api/playlist/${id}?${new URLSearchParams({ playlist_id: id, cursor, count: 100 })}`);
-    const items = (data?.media_resources || [])
-      .filter(m => m?.type === 'track' && m?.entity?.track_wrapper?.track)
-      .map(m => {
-        const t = m.entity.track_wrapper.track;
-        return { id: String(t.id), name: t.name, artists: (t.artists || []).map(a => a.name).filter(Boolean), album: t.album?.name || '', duration: Number(t.duration) || 0, cover: t.album?.url_cover || null };
-      });
-    all.push(...items);
-    if (!data?.has_more || !data?.next_cursor) break;
-    cursor = data.next_cursor;
-  }
-  return all;
-}
-
 const expCloseModal = () => {
   const m = $('export-modal');
   if (!m) return;

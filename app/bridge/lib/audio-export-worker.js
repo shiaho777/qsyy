@@ -119,7 +119,7 @@ async function convert() {
   run([...args, output], '音频导出失败');
   if (format.extension === 'wav') write(output, wavWithPicture(read(output), image, type));
   const check = 'check-' + artwork;
-  run(['-xerror', '-i', output, '-map', '0:a:0', '-map', '0:v:0', '-t', '0.1', '-f', 'null', '-',
+  run(['-xerror', '-i', output, '-map', '0:a:0', '-map', '0:v:0', '-f', 'null', '-',
     '-map', '0:v:0', '-c:v', 'copy', '-frames:v', '1', '-f', 'image2', '-update', '1', check], '无法验证音频或内嵌封面');
   if (!image.equals(read(check))) throw new Error('文件中的专辑封面校验失败');
   engine.save?.();
