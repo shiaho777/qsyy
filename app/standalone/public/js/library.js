@@ -34,9 +34,10 @@ async function runImport(mode) {
 }
 
 function setSearchPlaceholder() {
+  resetSearch();
   const input = $('search');
   if (!input) return;
-  input.placeholder = state.current?.kind === 'store' ? '在当前缓存内搜索…' : '在当前歌单内搜索…';
+  input.placeholder = state.current?.kind === 'store' ? '搜索当前缓存库' : '搜索当前歌单';
 }
 
 async function loadStores() {
@@ -53,7 +54,7 @@ async function loadStores() {
           : `<span class="st-fallback sm">${esc([...s.name][0] || '库')}</span>`}
         <div class="st-main">
           <div class="t"><span class="nm">${esc(s.name)}</span>${s.active ? '<span class="st-pill" title="新的在线缓存写进这个库">写入</span>' : ''}</div>
-          <div class="c">${s.tracks} 首 · ${(s.size / 1048576).toFixed(1)}MB${playingHere ? ' · 播放中' : ''}</div>
+          <div class="c">${s.tracks} 首 · ${audioSize(s.size)}${playingHere ? ' · 播放中' : ''}</div>
         </div>
         <button class="st-more" type="button" data-i="${i}" aria-label="「${esc(s.name)}」的操作" title="库操作">⋯</button>
       </div>`;
@@ -65,6 +66,13 @@ async function loadStores() {
       };
     });
     $('stores').querySelectorAll('.st-item').forEach(el => {
+      el.tabIndex = 0;
+      el.onkeydown = event => {
+        if (event.target === el && ['Enter', ' '].includes(event.key)) {
+          event.preventDefault();
+          el.click();
+        }
+      };
       el.onclick = () => openStoreView(state.storeSets[Number(el.dataset.i)].name);
     });
     armImgs($('stores'));
@@ -109,6 +117,7 @@ function storeTrackAsPlaylist(t, setName) {
     qualities: t.quality ? [t.quality] : [],
     lyric: false,
     preview: Boolean(t.preview),
+    size: t.complete ? Number(t.size) || 0 : 0,
     coverLocal: t.hasCover ? `/api/store/track-cover?set=${set}&id=${t.id}` : '',
     storeSrc: t.complete ? `/api/stream/${t.id}?set=${set}` : '',
   };
@@ -128,7 +137,7 @@ function openLibraryMenu(anchor, set) {
   items.push(['import', '导入到此库'], ['cover', '设置封面']);
   if (picked.cover) items.push(['uncover', '移除封面']);
   items.push(['backup', '备份']);
-  if (picked.active) items.push(['clear', '清空歌曲']);
+  items.push(['clear', '清空歌曲']);
   items.push(['del', '删除']);
   m.innerHTML = items.map(([k, label]) => `<button class="cm-item" data-k="${k}">${label}</button>`).join('');
   document.body.appendChild(m);
@@ -171,11 +180,7 @@ function openLibraryMenu(anchor, set) {
       a.href = `/api/backup?set=${encodeURIComponent(name)}`; a.download = '';
       document.body.appendChild(a); a.click(); a.remove();
     } else if (key === 'clear') {
-      if (!confirm(`清空缓存库「${name}」的全部歌曲?`)) return;
-      await fetch('/api/store/clear', { method: 'POST' });
-      state.storeProgress.clear();
-      toast('已清空', 'ok');
-      openStoreView(name);
+      await removeFromLibrary(name);
     } else if (key === 'del') {
       const playingHere = state.queueContext === `store:${name}`;
       let msg = `删除缓存库「${name}」?其中歌曲将全部移除。`;
@@ -191,12 +196,14 @@ function openLibraryMenu(anchor, set) {
 }
 
 async function openStoreView(name) {
+  state.current = null;
+  $('sentinel').onclick = null;
+  $('sentinel').disabled = true;
   state.storeView = { name };
   ls.set('storeView', name);
   document.querySelectorAll('#playlists .pl-item').forEach(el => el.classList.remove('active'));
   setMainMode();
-  state.filtered = null;
-  if ($('search')) $('search').value = '';
+  resetSearch();
   document.querySelector('.main').scrollTop = 0;
   showSkeleton();
   loadStores();
@@ -244,17 +251,14 @@ async function openStoreView(name) {
   renderHero();
   updateHeroSub();
   if (!tracks.length) {
-    $('tracks').innerHTML = '<div class="empty">这个缓存还没有歌曲。在线播放会写进当前写入库,也可以用「导入」加入歌单包</div>';
+    showEmptyStore();
     $('sentinel').textContent = '';
     if ($('sort-select')) $('sort-select').value = 'default';
     return;
   }
   await restorePlaylistOrder();
   if (state.storeView?.name !== name) return;
-  if (!state.current.order) {
-    state.current.rendered = 0;
-    appendRows(tracks, 0);
-  }
+  if (!state.current.order) rerenderRows();
   $('sentinel').textContent = '· 没有更多了 ·';
 }
 

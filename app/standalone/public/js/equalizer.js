@@ -8,7 +8,7 @@ function eqFloor() {
   if (eq) eq.querySelectorAll('i').forEach(el => { el.style.transform = 'scaleY(0.18)'; });
 }
 function startEqLoop() {
-  if (eqRaf || !analyser || !eqFreq) return;
+  if (document.documentElement.classList.contains('reduce-motion') || eqRaf || !analyser || !eqFreq) return;
   const tick = () => {
     eqRaf = 0;
     if (!audioCtx || audioCtx.state !== 'running' || audio.paused) { eqFloor(); return; }
@@ -45,70 +45,96 @@ function stopEqLoop() {
   eqFloor();
 }
 
+let effectGeneration = 0;
+let effectPending = false;
+
 async function applyEffect(key) {
+  const generation = ++effectGeneration;
+  const signal = trackController?.signal;
+  const current = () => generation === effectGeneration && !signal?.aborted;
   state.effect = key || null;
   ls.set('effect', state.effect);
-  if (!key) { teardownEffectChain(); state.effectOn = false; renderFxOptions(); return; }
   const fx = state.trackEffects.find(f => f.key === key);
-  if (!fx) return;
-  ensureGraph();
-  try {
-    let config = fx.config || null;
-    if (!config && fx.configUrl) config = await (await fetch(`/api/effect-config?url=${encodeURIComponent(fx.configUrl)}`)).json();
-    if (!config?.chains?.length) throw new Error('empty config');
-    if (state.effect !== key) return; // 已切走
-    teardownEffectChain();           // 此时 source → destination 直通
-    mediaSource.disconnect();        // 断开直通旁路
-    const nodes = buildEffectNodes(audioCtx, config);
-    let prev = mediaSource;
-    for (const n of nodes) {
-      const input = n.input || n;
-      const output = n.output || n;
-      prev.connect(input);
-      prev = output;
-    }
-    prev.connect(outputTap);
-    effectChain = { input: nodes[0] ? (nodes[0].input || nodes[0]) : null, output: prev, nodes };
-    state.effectOn = true;
-  } catch (e) {
-    toast('音效加载失败,已保持原声', 'err');
-    state.effect = null;
-    ls.set('effect', null);
-    state.effectOn = false;
+  effectPending = false;
+  if (!fx || !key) {
+    teardownEffectChain();
+    renderFxOptions();
+    return;
   }
+  try {
+    ensureGraph();
+    let config = fx.config;
+    if (!config && fx.configUrl) {
+      teardownEffectChain();
+      effectPending = true;
+      renderFxOptions();
+      config = await api('/api/effect-config?url=' + encodeURIComponent(fx.configUrl), { signal });
+    }
+    if (!current()) return;
+    const nodes = buildEffectNodes(audioCtx, config);
+    if (!nodes.length) throw new Error('没有可用音效节点');
+    const input = nodes[0].input || nodes[0];
+    let output = nodes[0].output || nodes[0];
+    for (const node of nodes.slice(1)) {
+      output.connect(node.input || node);
+      output = node.output || node;
+    }
+    output.connect(outputTap);
+    teardownEffectChain();
+    mediaSource.disconnect();
+    mediaSource.connect(input);
+    effectChain = { input, output, nodes };
+    state.effectOn = true;
+  } catch {
+    if (!current()) return;
+    teardownEffectChain();
+    toast('音效加载失败，当前使用原声', 'err');
+  }
+  effectPending = false;
   renderFxOptions();
 }
 
-async function refreshTrackEffects() {
+async function refreshTrackEffects(signal) {
   const t = state.queue[state.queueIndex];
   if (!t) { renderFxOptions(); return; }
-  try {
-    const r = await (await fetch(`/api/effects/${t.id}`)).json();
-    state.trackEffects = r.effects || [];
-  } catch (_) { state.trackEffects = []; }
-  // 对齐客户端行为:当前音效在新歌上不可用时自动关闭
-  if (state.effect && !state.trackEffects.some(f => f.key === state.effect)) {
-    if (state.effectOn) { teardownEffectChain(); state.effectOn = false; }
-    state.effect = null;
-    ls.set('effect', null);
-  } else if (state.effect && !state.effectOn) {
+  effectGeneration++;
+  effectPending = false;
+  state.trackEffects = state.trackEffects.filter(f => f.key !== 'intelligent');
+  if (state.effect === 'intelligent') {
+    teardownEffectChain();
+    effectPending = true;
+  } else if (state.effect && !state.effectOn && state.trackEffects.some(f => f.key === state.effect)) {
     applyEffect(state.effect);
   }
   renderFxOptions();
+  try {
+    const r = await api('/api/effects/' + t.id, { signal });
+    if (signal.aborted) return;
+    if (Array.isArray(r.effects)) state.trackEffects = r.effects;
+  } catch {
+    if (signal.aborted) return;
+  }
+  if (state.effect && (state.effect === 'intelligent' || !state.effectOn)) {
+    await applyEffect(state.effect);
+  } else renderFxOptions();
 }
 
 function renderFxOptions() {
   const select = $('fx-select');
   if (!select) return;
-  const fx = state.trackEffects.find(f => f.key === 'intelligent');
-  const presets = state.trackEffects.filter(f => f.key !== 'intelligent');
   const options = ['<option value="">原声</option>'];
-  if (fx) options.push(`<option value="intelligent"${state.effect === 'intelligent' ? ' selected' : ''}>智能音效</option>`);
-  for (const p of presets) options.push(`<option value="${p.key}"${state.effect === p.key ? ' selected' : ''}>${esc(p.name)}</option>`);
+  const catalog = state.trackEffects.slice();
+  if (state.effect && !catalog.some(f => f.key === state.effect)) {
+    catalog.push({ key: state.effect, name: state.effect === 'intelligent' ? '智能音效' : '预设音效' });
+  }
+  for (const fx of catalog) {
+    const selected = state.effect === fx.key;
+    const label = selected && effectPending ? '加载中…' : selected && !state.effectOn ? '暂用原声' : fx.name;
+    options.push(`<option value="${esc(fx.key)}">${esc(label)}</option>`);
+  }
   select.innerHTML = options.join('');
   select.value = state.effect || '';
-  select.title = fx
-    ? '智能音效为汽水接口逐曲调校;其余为官方同款目录,Web Audio 实时渲染'
-    : '当前歌曲无智能音效;预置音效为官方同款目录,Web Audio 实时渲染';
+  select.title = state.effect && !state.effectOn
+    ? '保留音效偏好，当前使用原声。下一首会重新匹配。'
+    : '智能音效按歌曲匹配，其他预设可跨歌曲使用';
 }
-

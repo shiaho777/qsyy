@@ -97,6 +97,7 @@ body.locked #lock { background: rgba(0,0,0,.55); color: #fff; }
     <div class="line sub" id="l2"></div>
   </div>
 </div>
+<script src="/js/lyric-sync.js"></script>
 <script>
 (() => {
   const api = window.QsyyDesktop && window.QsyyDesktop.lyrics;
@@ -123,16 +124,6 @@ body.locked #lock { background: rgba(0,0,0,.55); color: #fff; }
     const c = S.clock;
     if (c.trackId && S.state.trackId && c.trackId !== S.state.trackId) return -1;
     return c.playing ? c.pos + (Date.now() - c.at) * (c.rate || 1) : c.pos;
-  }
-
-  function indexAt(ms) {
-    const lines = S.state.lines;
-    let lo = 0, hi = lines.length - 1, idx = -1;
-    while (lo <= hi) {
-      const mid = (lo + hi) >> 1;
-      if (lines[mid].ms <= ms) { idx = mid; lo = mid + 1; } else hi = mid - 1;
-    }
-    return idx;
   }
 
   function setLine(el, html, animate) {
@@ -163,12 +154,7 @@ body.locked #lock { background: rgba(0,0,0,.55); color: #fff; }
       main = line.words && line.words.length
         ? line.words.map(w => `<span class="w">${esc(w.w)}</span>`).join('')
         : `<span class="w">${esc(line.text)}</span>`;
-      const next = lines[idx + 1];
-      // 副行优先级:翻译 > 背景人声(带自己的翻译) > 罗马音 > 下一句预览
-      if (line.cn) sub = esc(line.cn);
-      else if (line.bg && line.bg.text) sub = esc(line.bg.text) + (line.bg.cn ? ` · ${esc(line.bg.cn)}` : '');
-      else if (line.roman) sub = esc(line.roman);
-      else sub = next ? esc(next.text) : '';
+      sub = esc(lyricSync.secondary(line, lines[idx + 1], S.state.visible));
     }
     setLine(l1, main, true);
     setLine(l2, sub, true);
@@ -182,6 +168,8 @@ body.locked #lock { background: rgba(0,0,0,.55); color: #fff; }
 
   function fill(span, p) {
     // soft 8% edge: map 0..1 onto -8%..100% so 0 is fully unlit and 1 fully lit
+    if (span.progress === p) return;
+    span.progress = p;
     const a = p * 108 - 8;
     span.style.setProperty('--a', `${a.toFixed(2)}%`);
     span.style.setProperty('--b', `${(a + 8).toFixed(2)}%`);
@@ -205,7 +193,7 @@ body.locked #lock { background: rgba(0,0,0,.55); color: #fff; }
       for (let i = 0; i < S.spans.length; i += 1) {
         const w = S.words[i];
         if (!w) break;
-        const p = clamp(w.d > 0 ? (ms - w.t) / w.d : (ms >= w.t ? 1 : 0), 0, 1);
+        const p = lyricSync.progress(w, ms);
         fill(S.spans[i], p);
         if (p > 0) x = S.spans[i].offsetLeft + S.spans[i].offsetWidth * p;
       }
@@ -223,12 +211,17 @@ body.locked #lock { background: rgba(0,0,0,.55); color: #fff; }
   }
 
   function frame() {
-    requestAnimationFrame(frame);
+    S.raf = 0;
     const ms = nowMs();
-    const idx = S.state.lines.length ? indexAt(ms) : -1;
+    const idx = lyricSync.indexAt(S.state.lines, ms);
     const key = `${S.state.trackId}|${S.state.status}|${S.state.lines.length}|${idx}`;
     if (key !== S.key) { S.key = key; S.idx = idx; build(idx); }
     paint(ms);
+    if (S.clock.playing && S.state.lines.length) scheduleFrame();
+  }
+
+  function scheduleFrame() {
+    if (!S.raf) S.raf = requestAnimationFrame(frame);
   }
 
   function applyGlow(glow) {
@@ -264,6 +257,7 @@ body.locked #lock { background: rgba(0,0,0,.55); color: #fff; }
     S.fs = clamp(fs, 18, 56);
     localStorage.setItem(FS_KEY, String(S.fs));
     document.documentElement.style.setProperty('--fs', `${S.fs}px`);
+    scheduleFrame();
     requestAnimationFrame(reportLayout);
   }
 
@@ -282,9 +276,11 @@ body.locked #lock { background: rgba(0,0,0,.55); color: #fff; }
       title: String(s && s.title || ''),
       artist: String(s && s.artist || ''),
       status: String(s && s.status || 'idle'),
+      visible: s?.visible || {},
       lines: Array.isArray(s && s.lines) ? s.lines : [],
     };
     S.key = null;
+    scheduleFrame();
   }
 
   function onClock(c) {
@@ -298,6 +294,7 @@ body.locked #lock { background: rgba(0,0,0,.55); color: #fff; }
     };
     $('play').innerHTML = S.clock.playing ? ICON.pause : ICON.play;
     applyGlow(c.glow);
+    scheduleFrame();
   }
 
   document.querySelectorAll('[data-cmd]').forEach(btn => {
@@ -309,7 +306,7 @@ body.locked #lock { background: rgba(0,0,0,.55); color: #fff; }
   $('lock').addEventListener('click', () => {
     if (api) api.setLocked(!S.locked); else setLocked(!S.locked);
   });
-  window.addEventListener('resize', () => { S.key = null; reportLayout(); });
+  window.addEventListener('resize', () => { S.key = null; scheduleFrame(); reportLayout(); });
 
   $('play').innerHTML = ICON.play;
   setLocked(false);
@@ -328,7 +325,7 @@ body.locked #lock { background: rgba(0,0,0,.55); color: #fff; }
     document.addEventListener('mouseleave', () => setHover(false));
     window.__qsyyLyrics = { state: onState, clock: onClock, hover: setHover, lock: setLocked };
   }
-  requestAnimationFrame(frame);
+  scheduleFrame();
 })();
 </script>
 </body>

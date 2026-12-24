@@ -1,6 +1,8 @@
 // ---------------------------------------------------------------- audio effects (Web Audio DSP, aligned with track_v2 audio_effects)
 
 let audioCtx = null;
+let levelCompressor = null;
+let levelTrim = null;
 let mediaSource = null;      // MediaElementSource(只能建一次)
 let outputTap = null;        // 常驻汇流点:mediaSource → (音效链) → outputTap → analyser → destination
 let analyser = null;         // 实时频谱分析,驱动列表小波浪
@@ -38,7 +40,7 @@ function buildReverbIR(ctx, rt60, dry2wet) {
 
 // 按 track_v2 下发的 DSP 链构建 Web Audio 节点
 function buildEffectNodes(ctx, config) {
-  const chain = (config?.chains || []).find(c => c.enable !== false) || (config?.chains || [])[0];
+  const chain = (config?.chains || []).find(c => c.enable !== false);
   const nodes = [];
   for (const node of (chain?.nodes || [])) {
     if (node.enable === false) continue;
@@ -68,8 +70,12 @@ function buildEffectNodes(ctx, config) {
     } else if (node.type === 'stereo_width') {
       // M/S 展宽:side *= width(简化实现,近似官方 ms_crossfeed)
       const ms = node.ms_crossfeed_params || {};
-      if (ms.enable !== false && (ms.width || 1) !== 1) {
+      if (ms.enable !== false && (ms.width ?? 1) !== 1) {
+        const input = ctx.createGain();
+        input.channelCount = 2;
+        input.channelCountMode = 'explicit';
         const splitter = ctx.createChannelSplitter(2);
+        input.connect(splitter);
         const merger = ctx.createChannelMerger(2);
         const mid = ctx.createGain(); mid.gain.value = 0.5;
         const side = ctx.createGain(); side.gain.value = 0.5 * (ms.width ?? 1);
@@ -82,8 +88,11 @@ function buildEffectNodes(ctx, config) {
         sideL.connect(side); sideR.connect(side);
         mid.connect(midL); mid.connect(midR);
         midL.connect(merger, 0, 0); side.connect(merger, 0, 0);
-        midR.connect(merger, 0, 1); side.connect(merger, 0, 1);
-        nodes.push({ input: splitter, output: merger });
+        const inverted = ctx.createGain();
+        inverted.gain.value = -1;
+        side.connect(inverted);
+        midR.connect(merger, 0, 1); inverted.connect(merger, 0, 1);
+        nodes.push({ input, output: merger });
       }
     } else if (node.type === 'fdn_reverb') {
       const convolver = ctx.createConvolver();
@@ -120,14 +129,36 @@ function ensureGraph() {
     eqFreq = new Uint8Array(analyser.frequencyBinCount);
     outputTap = audioCtx.createGain();
     mediaSource.connect(outputTap);
-    outputTap.connect(analyser);
     analyser.connect(audioCtx.destination);
+    updateLeveling();
   }
-  if (audioCtx.state === 'suspended') audioCtx.resume().then(startEqLoop).catch(() => {});
+  if (audioCtx.state === 'suspended' || audioCtx.state === 'interrupted') audioCtx.resume().then(startEqLoop).catch(() => {});
   else startEqLoop();
 }
 
+function updateLeveling() {
+  if (!outputTap) return;
+  if (state.level && !levelCompressor) {
+    levelCompressor = audioCtx.createDynamicsCompressor();
+    levelCompressor.threshold.value = -18;
+    levelCompressor.knee.value = 10;
+    levelCompressor.ratio.value = 3;
+    levelCompressor.attack.value = 0.012;
+    levelCompressor.release.value = 0.45;
+    levelTrim = audioCtx.createGain();
+    levelTrim.gain.value = dbToGain(-6);
+    levelCompressor.connect(levelTrim);
+  }
+  outputTap.disconnect();
+  levelTrim?.disconnect();
+  if (state.level) {
+    outputTap.connect(levelCompressor);
+    levelTrim.connect(analyser);
+  } else outputTap.connect(analyser);
+}
+
 function teardownEffectChain() {
+  state.effectOn = false;
   try { effectChain.input?.disconnect(); } catch (_) {}
   for (const n of effectChain.nodes) {
     try { (n.output || n).disconnect(); } catch (_) {}

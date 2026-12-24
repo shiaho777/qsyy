@@ -4,7 +4,7 @@ const fs = require('fs');
 const path = require('path');
 const { Worker } = require('node:worker_threads');
 const { spawn } = require('child_process');
-const { decodeCover, friendlyRestoreError, normalizeRestoreInput } = require('./restore-input');
+const { decodeCover, friendlyRestoreError, normalizeRestoreInput, validateDownloadSource } = require('./restore-input');
 
 const FORMAT_SETTINGS = {
   source: { extension: '' },
@@ -60,8 +60,8 @@ class RestoreService {
       '--output-dir', normalized.outputDir,
       '--lmdb-module', runtime.lmdb,
       '--quality', normalized.quality,
-      '--fuzzy',
-      '--wait-ms', '120000',
+      '--fuzzy', '--download',
+      '--wait-ms', normalized.quality === 'auto' && !input.incompleteSource ? '120000' : '0',
     ];
     if (normalized.trackId) args.push('--track-id', normalized.trackId);
     for (const url of normalized.audioUrls) args.push('--audio-url', url);
@@ -140,6 +140,7 @@ class RestoreService {
           });
           let output;
           try {
+            result.quality = validateDownloadSource(normalized.quality, result);
             output = await this.finalizeOutput(result.output, normalized);
             result.size = this.filesystem.statSync(output).size;
           } catch (error) {
@@ -153,6 +154,7 @@ class RestoreService {
           }
           this.events.publish('download-completed', input, jobId, {
             status: 'completed',
+            quality: result.quality,
             progress: 100,
             phase: '\u4e0b\u8f7d\u5b8c\u6210',
             chunkId: result?.chunkId || '',
@@ -228,7 +230,7 @@ class RestoreService {
         worker.once('exit', code => reject(new Error(`转码进程异常退出 (${code})`)));
       });
       let target = this.path.join(outputDir, base + '.' + extension);
-      for (let n = 2; this.filesystem.existsSync(target); n++) {
+      for (let n = 2; this.filesystem.existsSync(target) || this.filesystem.existsSync(this.lyricsPath(target)); n++) {
         target = this.path.join(outputDir, `${base} (${n}).${extension}`);
       }
       this.filesystem.renameSync(this.path.join(dir, output), target);
@@ -244,13 +246,15 @@ class RestoreService {
     }
   }
 
+  lyricsPath(output) {
+    const { dir, name } = this.path.parse(output);
+    return this.path.join(dir, '歌词', name + '.lrc');
+  }
+
   writeLyrics(normalized, output) {
-    const root = this.path.join(normalized.outputDir, '\u6b4c\u8bcd');
-    const sourceName = normalized.title || output.split(/[\\/]/).pop() || 'unknown';
-    const name = sourceName.replace(/[<>:"/\\|?*\x00-\x1f]/g, '_').slice(0, 120);
-    const target = this.path.join(root, `${name}.lrc`);
-    this.filesystem.mkdirSync(root, { recursive: true });
-    this.filesystem.writeFileSync(target, `${normalized.lyricsText}\n`, 'utf8');
+    const target = this.lyricsPath(output);
+    this.filesystem.mkdirSync(this.path.dirname(target), { recursive: true });
+    this.filesystem.writeFileSync(target, `${normalized.lyricsText}\n`, { encoding: 'utf8', flag: 'wx' });
     return target;
   }
 }
