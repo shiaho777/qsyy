@@ -18,19 +18,25 @@
 <body>
 <div id="app">
 
-  <button id="sidebar-toggle" class="sidebar-toggle" title="歌单"><svg class="ic" viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h10"/></svg></button>
+  <header class="mobile-nav">
+    <button aria-controls="sidebar" aria-expanded="false" aria-label="打开侧栏" id="sidebar-toggle" class="sidebar-toggle" title="歌单"><svg class="ic" viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h10"/></svg></button>
+    <strong id="mobile-title">qsyy</strong>
+    <button data-commands aria-label="搜索歌曲、歌单和命令"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><circle cx="10" cy="10" r="6.8"/><path d="m15 15 5.5 5.5"/></svg></button>
+    <button data-settings aria-label="设置"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7h4m4 0h10M3 17h10m4 0h4"/><circle cx="9" cy="7" r="2.5"/><circle cx="15" cy="17" r="2.5"/></svg></button>
+  </header>
   <div id="sidebar-backdrop" class="sidebar-backdrop"></div>
 
-  <aside class="sidebar">
+  <aside id="sidebar" class="sidebar">
     <div class="brand"><img src="/icons/favicon.svg" alt=""><div><div class="b-name">qsyy</div><div class="b-tag">汽水收藏播放器</div></div></div>
+    <button class="quick-find" data-commands><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><circle cx="10" cy="10" r="6.8"/><path d="m15 15 5.5 5.5"/></svg>快速查找<kbd>⌘ / Ctrl K</kbd></button>
     <div id="user" class="user"></div>
     <nav class="nav-main">
-      <div id="nav-recommend" class="nav-main-item active"><span class="nav-ic">✦</span><span>推荐</span></div>
-      <div id="nav-listening" class="nav-main-item"><span class="nav-ic">◉</span><span>听歌模式</span></div>
+      <button type="button" id="nav-recommend" class="nav-main-item"><span class="nav-ic" aria-hidden="true">✦</span><span>推荐</span></button>
+      <button type="button" id="nav-listening" class="nav-main-item"><span class="nav-ic" aria-hidden="true">◉</span><span>听歌模式</span></button>
     </nav>
-    <div class="nav-caption">我的歌单 <button id="refresh" class="cap-btn" type="button" title="重新拉取汽水歌单,本地排序恢复官方顺序">同步</button><button id="export-btn" class="cap-btn" type="button" title="导出歌单为 ZIP 包">导出</button></div>
+    <div class="nav-caption">我的歌单 <button id="refresh" class="cap-btn" type="button" title="同步汽水歌单，保留本地排序">同步</button><button id="export-btn" class="cap-btn" type="button" title="导出歌单为 ZIP 包">导出</button></div>
     <nav id="playlists" class="playlists"></nav>
-    <div class="nav-caption">我的缓存 <button id="store-add-btn" class="cap-btn" type="button" title="新建、导入或同步" aria-label="添加缓存库">＋</button></div>
+    <div class="nav-caption">我的缓存 <button id="space-open" class="cap-btn" type="button" aria-label="查看缓存空间">空间</button><button id="store-add-btn" class="cap-btn" type="button" title="新建、导入或同步" aria-label="添加缓存库">＋</button></div>
     <div id="store-pop" class="store-pop hidden">
       <div id="store-add-menu" class="store-add-menu">
         <button id="store-empty-btn" class="add-opt" type="button">新建缓存库</button>
@@ -50,11 +56,8 @@
       <input id="export-icon-file" type="file" accept="image/*" style="display:none">
       <input id="sync-icon-file" type="file" accept="image/*" style="display:none">
       <div id="foot-meta" class="foot-meta" title="未缓存的歌需先在汽水音乐里播放一次">
+        <button data-settings class="settings-entry" title="打开设置（⌘ / Ctrl + ,）"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7h4m4 0h10M3 17h10m4 0h4"/><circle cx="9" cy="7" r="2.5"/><circle cx="15" cy="17" r="2.5"/></svg>设置</button>
         <a id="gh-link" href="https://github.com/shiaho777/qsyy" target="_blank" rel="noopener" title="在 GitHub 上查看 qsyy"><svg class="ic solid" viewBox="0 0 24 24"><path d="M12 .297c-6.63 0-12 5.373-12 12 0 5.303 3.438 9.8 8.205 11.385.6.113.82-.258.82-.577 0-.285-.01-1.04-.015-2.04-3.338.724-4.042-1.61-4.042-1.61C4.422 18.07 3.633 17.7 3.633 17.7c-1.087-.744.084-.729.084-.729 1.205.084 1.838 1.236 1.838 1.236 1.07 1.835 2.809 1.305 3.495.998.108-.776.417-1.305.76-1.605-2.665-.3-5.466-1.332-5.466-5.93 0-1.31.465-2.38 1.235-3.22-.135-.303-.54-1.523.105-3.176 0 0 1.005-.322 3.3 1.23.96-.267 1.98-.399 3-.405 1.02.006 2.04.138 3 .405 2.28-1.552 3.285-1.23 3.285-1.23.645 1.653.24 2.873.12 3.176.765.84 1.23 1.91 1.23 3.22 0 4.61-2.805 5.625-5.475 5.92.42.36.81 1.096.81 2.22 0 1.606-.015 2.896-.015 3.286 0 .315.21.69.825.57C20.565 22.092 24 17.592 24 12.297c0-6.627-5.373-12-12-12"/></svg></a>
-        <span id="app-version" class="app-version"></span>
-        <button id="check-update" class="update-btn" title="对比 GitHub 最新 Release 检查更新">检查更新</button>
-        <label class="auto-upd" title="启动后自动静默检查新版本"><input id="update-auto" type="checkbox" checked><span class="auto-upd-track" aria-hidden="true"></span><span class="auto-upd-text">自动</span></label>
-        <button id="ob-replay" class="foot-mini-btn" type="button" title="重新查看首次使用引导">引导</button>
         <a id="obs-link" class="obs-link" href="/obs.html" target="_blank" rel="noopener" title="OBS 歌词覆盖层（透明背景）">OBS</a>
       </div>
     </div>
@@ -65,44 +68,58 @@
     <div id="listening-grid" class="listening-grid"></div>
     <div id="feed-grid" class="feed-grid"></div>
     <div class="toolbar">
-      <div class="search-wrap">
-        <span class="search-icon"><svg class="ic" viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.5"/><path d="M16 16l4.5 4.5"/></svg></span>
-        <input id="search" type="text" placeholder="在当前歌单内搜索…" autocomplete="off">
+      <div class="search-tools">
+        <div class="search-wrap">
+          <select id="search-field" aria-label="搜索范围">
+            <option value="all">全部</option>
+            <option value="title">歌名</option>
+            <option value="artist">歌手</option>
+            <option value="album">专辑</option>
+          </select>
+          <input id="search" aria-label="搜索当前列表" type="text" placeholder="搜索当前歌单" autocomplete="off" maxlength="120" enterkeyhint="search" aria-controls="search-history" aria-expanded="false">
+          <button id="search-clear" aria-label="清空搜索" title="清空搜索（Esc）" class="hidden"><svg class="ic" viewBox="0 0 24 24"><path d="m6 6 12 12m0-12L6 18"/></svg></button>
+          <div id="search-history" class="hidden"></div>
+        </div>
+        <button id="browse-music" type="button" aria-haspopup="dialog" title="浏览当前列表的歌手和专辑">
+          <svg class="ic" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>浏览
+        </button>
       </div>
       <div class="toolbar-actions">
         <div class="tb-group" role="group" aria-label="播放">
-        <select id="sort-select" class="pill-select" title="排序方式;拖动列表行可自定义顺序,「同步」恢复汽水默认排序">
+        <select aria-label="歌曲排序" id="sort-select" class="pill-select" title="拖动列表行可自定义顺序，选择默认排序可恢复汽水顺序">
           <option value="default">默认排序</option>
           <option value="az">字母 A→Z</option>
+          <option value="artist">按歌手</option>
+          <option value="album">按专辑</option>
           <option value="duration">时长 短→长</option>
           <option value="random">随机</option>
           <option value="lyric">有歌词在前</option>
           <option value="custom" disabled>自定义</option>
         </select>
-        <select id="fx-select" class="pill-select" title="音效:智能音效为汽水接口逐曲调校,其余为官方同款目录,Web Audio 实时渲染"></select>
+        <select aria-label="播放音效" id="fx-select" class="pill-select" title="音效:智能音效为汽水接口逐曲调校,其余为官方同款目录,Web Audio 实时渲染"></select>
         </div>
-        <span class="tb-sep" aria-hidden="true"></span>
-        <div class="tb-group" role="group" aria-label="下载">
-        <select id="quality-select" class="pill-select" title="下载音质">
-          <option value="lossless">无损音质</option>
-          <option value="hi_res">Hi-Res</option>
-          <option value="spatial">空间音频</option>
-          <option value="highest" selected>极高音质</option>
-          <option value="higher">高音质</option>
-          <option value="medium">标准音质</option>
-        </select>
-        <select id="format-select" class="pill-select" title="默认下载格式">
-          <option value="source" selected>源文件</option>
-          <option value="m4a">M4A</option>
-          <option value="mp3">MP3</option>
-          <option value="flac">FLAC</option>
-          <option value="wav">WAV</option>
-          <option value="ogg">OGG</option>
-        </select>
-        <button id="download-all" class="btn ghost" title="批量下载当前列表(已缓存的歌)"><svg class="ic" viewBox="0 0 24 24"><path d="M12 4v11m0 0l-4.5-4.5M12 15l4.5-4.5M5 19.5h14"/></svg>下载全部</button>
-        <button id="download-current" class="btn ghost" title="下载当前播放的歌曲"><svg class="ic" viewBox="0 0 24 24"><path d="M12 4v9m0 0l-3.5-3.5M12 13l3.5-3.5M7 18h10"/></svg>下载单曲</button>
-        </div>
+        <button id="download-options" class="btn ghost" aria-haspopup="dialog">
+          <svg class="ic" viewBox="0 0 24 24"><path d="M12 4v11m0 0l-4.5-4.5M12 15l4.5-4.5M5 19.5h14"/></svg>
+          <span>下载</span><span id="format-label"></span>
+        </button>
       </div>
+    </div>
+    <div id="search-summary" class="hidden">
+      <button id="browse-back" type="button" class="hidden"></button>
+      <span id="search-status" role="status"></span>
+      <select id="search-order" class="pill-select" aria-label="搜索结果顺序">
+        <option value="rank">按相关度</option>
+        <option value="list">按列表顺序</option>
+      </select>
+    </div>
+    <div id="selection-bar" class="hidden" role="group" aria-label="批量操作">
+      <strong id="selection-count" aria-live="polite"></strong>
+      <button class="btn ghost" id="select-results">全选结果</button>
+      <button class="btn ghost" id="select-none">取消选择</button>
+      <button class="btn ghost" id="select-top" title="仅调整本机顺序">移到顶部</button>
+      <button class="btn ghost" id="select-download">下载所选</button>
+      <button class="btn ghost st-danger" id="select-remove">移除所选</button>
+      <button class="btn ghost" id="select-exit">退出</button>
     </div>
     <div id="list-head" class="list-head">
       <span class="h-idx">#</span><span class="h-cover" aria-hidden="true"></span><span class="h-title">标题</span>
@@ -110,28 +127,28 @@
       <span class="h-dur">时长</span><span class="h-cache">缓存</span>
     </div>
     <div id="tracks" class="tracks"></div>
-    <div id="sentinel" class="sentinel"></div>
+    <button type="button" id="sentinel" disabled class="sentinel" aria-live="polite"></button>
   </main>
 
   <footer class="player" id="player">
-    <div class="now">
-      <img id="p-cover" class="cover" alt="">
-      <div class="meta">
-        <div id="p-title" class="title">qsyy 收藏播放器</div>
-        <div id="p-artist" class="artist">选一首歌开始 · 空格播放/暂停</div>
-      </div>
-    </div>
+    <button class="now" id="open-player" type="button" title="打开全屏播放器">
+      <img id="p-cover" class="cover" alt="" src="/icons/record.svg">
+      <span class="meta">
+        <span id="p-title" class="title">qsyy 收藏播放器</span>
+        <span id="p-artist" class="artist">选择歌曲开始播放</span>
+      </span>
+    </button>
     <div class="controls">
       <div class="buttons">
-        <button id="p-shuffle" class="mode" title="随机播放"><svg class="ic" viewBox="0 0 24 24"><path d="M3 7h3.5c5.5 0 8.5 10 14 10H21M3 17h3.5c2.2 0 3.9-1.5 5.2-3.2M12.4 10.1C13.7 8.5 15.4 7 17.5 7H21M18.5 4.5L21 7l-2.5 2.5M18.5 14.5L21 17l-2.5 2.5"/></svg></button>
-        <button id="p-prev" title="上一首"><svg class="ic" viewBox="0 0 24 24"><path d="M18 6v12L8.5 12zM6 5.5v13"/></svg></button>
+        <button id="p-shuffle" class="mode" title="随机播放（S）"><svg class="ic" viewBox="0 0 24 24"><path d="M3 7h3.5c5.5 0 8.5 10 14 10H21M3 17h3.5c2.2 0 3.9-1.5 5.2-3.2M12.4 10.1C13.7 8.5 15.4 7 17.5 7H21M18.5 4.5L21 7l-2.5 2.5M18.5 14.5L21 17l-2.5 2.5"/></svg></button>
+        <button id="p-prev" title="上一首（⌘ / Ctrl + ←）"><svg class="ic" viewBox="0 0 24 24"><path d="M18 6v12L8.5 12zM6 5.5v13"/></svg></button>
         <button id="p-play" class="play" title="播放/暂停 (空格)"><svg class="ic solid" viewBox="0 0 24 24"><path d="M8 5.5v13l10-6.5z"/></svg></button>
-        <button id="p-next" title="下一首"><svg class="ic" viewBox="0 0 24 24"><path d="M6 6v12l9.5-6zM18 5.5v13"/></svg></button>
+        <button id="p-next" title="下一首（⌘ / Ctrl + →）"><svg class="ic" viewBox="0 0 24 24"><path d="M6 6v12l9.5-6zM18 5.5v13"/></svg></button>
         <button id="p-repeat" class="mode" title="循环模式"><svg class="ic" viewBox="0 0 24 24"><path d="M4 12V9a3 3 0 0 1 3-3h13m0 0l-3-3m3 3l-3 3M20 12v3a3 3 0 0 1-3 3H4m0 0l3 3m-3-3l3-3"/></svg></button>
       </div>
       <div class="progress">
         <span id="p-cur" class="time">0:00</span>
-        <div class="seekbar" id="p-seekbar" title="拖动快进 / 快退">
+        <div class="seekbar" id="p-seekbar" role="slider" aria-label="播放进度" aria-valuemin="0">
           <div class="rail"></div>
           <div class="buffer" id="p-buffer"></div>
           <div class="fill" id="p-fill"></div>
@@ -142,11 +159,11 @@
     </div>
     <div class="player-side">
       <button id="p-desklyrics-btn" class="side-btn hidden" title="桌面歌词"><svg class="ic" viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="12" rx="2"/><path d="M7 10h10M9 13.5h6M9 20.5h6"/></svg></button>
-      <button id="p-lyrics-btn" class="side-btn" title="歌词"><svg class="ic" viewBox="0 0 24 24"><path d="M5 5h14M5 9.5h14M5 14h9M5 18.5h6"/></svg></button>
-      <button id="p-queue-btn" class="side-btn" title="播放队列"><svg class="ic" viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h10"/></svg><span id="p-queue-count" class="count"></span></button>
-      <span class="vol-wrap"><span id="p-vol-icon" title="静音切换"></span><input id="p-vol" type="range" min="0" max="100" value="90" title="音量"></span>
+      <button id="p-lyrics-btn" aria-expanded="false" aria-controls="lyrics-panel" class="side-btn" title="歌词（L）"><svg class="ic" viewBox="0 0 24 24"><path d="M5 5h14M5 9.5h14M5 14h9M5 18.5h6"/></svg></button>
+      <button id="p-queue-btn" aria-expanded="false" aria-controls="queue-panel" class="side-btn" title="播放队列（Q）"><svg class="ic" viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h10"/></svg><span id="p-queue-count" class="count"></span></button>
+      <span class="vol-wrap"><button id="p-vol-icon" type="button" title="静音切换"></button><input id="p-vol" type="range" min="0" max="100" value="90" title="音量"></span>
       <button id="p-sleep-btn" class="side-btn" title="睡眠定时器"><svg class="ic" viewBox="0 0 24 24"><path d="M20.5 14.2A8.5 8.5 0 0 1 9.8 3.5a8.5 8.5 0 1 0 10.7 10.7z"/></svg><span id="p-sleep-count" class="count"></span></button>
-      <button id="p-downloads-btn" class="side-btn" title="下载任务"><svg class="ic" viewBox="0 0 24 24"><path d="M12 4v11m0 0l-4.5-4.5M12 15l4.5-4.5M5 19.5h14"/></svg></button>
+      <button id="p-downloads-btn" aria-expanded="false" aria-controls="downloads-panel" class="side-btn" title="下载任务"><svg class="ic" viewBox="0 0 24 24"><path d="M12 4v11m0 0l-4.5-4.5M12 15l4.5-4.5M5 19.5h14"/></svg></button>
     </div>
     <audio id="audio" preload="none"></audio>
   </footer>
@@ -165,37 +182,123 @@
   </div>
 
   <div id="queue-panel" class="panel hidden">
-    <header>播放队列 <button id="close-queue" class="panel-close"><svg class="ic" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg></button></header>
-    <div id="queue-list" class="panel-body"></div>
+    <header><span>播放队列 <span id="queue-total"></span></span>
+      <button id="queue-locate" type="button" disabled><svg class="ic" viewBox="0 0 24 24"><circle cx="12" cy="12" r="7"/><circle cx="12" cy="12" r="2"/><path d="M12 2v3m0 14v3M2 12h3m14 0h3"/></svg>定位当前</button>
+      <button id="close-queue" class="panel-close" aria-label="关闭播放队列"><svg class="ic" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg></button></header>
+    <div id="queue-list" class="panel-body"><div id="queue-rows"></div></div>
   </div>
 
+  <dialog id="preferences" aria-labelledby="preferences-title">
+    <div class="pref-head">
+      <h2 id="preferences-title">设置</h2>
+      <button id="preferences-close" autofocus class="panel-close" aria-label="关闭"><svg class="ic" viewBox="0 0 24 24"><path d="m6 6 12 12m0-12L6 18"/></svg></button>
+    </div>
+    <div class="pref-body">
+      <section class="pref-section">
+        <h3 class="settings-only">下载偏好</h3>
+        <label>源音质<select id="quality-select" class="pill-select" title="下载源音质，指定音质需要对应的完整缓存">
+          <option value="auto" selected>自动匹配缓存</option>
+          <option value="lossless">无损音质</option>
+          <option value="hi_res">Hi-Res</option>
+          <option value="spatial">空间音频</option>
+          <option value="highest">极高音质</option>
+          <option value="higher">高音质</option>
+          <option value="medium">标准音质</option>
+        </select></label>
+        <label>文件格式<select id="format-select" class="pill-select" title="默认下载格式">
+          <option value="source" selected>源文件</option>
+          <option value="m4a">M4A</option>
+          <option value="mp3">MP3</option>
+          <option value="flac">FLAC</option>
+          <option value="wav">WAV</option>
+          <option value="ogg">OGG</option>
+        </select></label>
+        <p id="download-hint"></p>
+      </section>
+      <section class="download-only download-actions">
+        <button id="download-current"><span>下载当前歌曲</span><small id="download-song"></small></button>
+        <button id="download-all"><span id="download-all-label">下载全部</span><small id="download-scope"></small></button>
+      </section>
+      <section class="pref-section settings-only">
+        <h3>播放</h3>
+        <label>预加载下一首<select id="preload-next" class="pill-select"><option value="on">开启</option><option value="off">关闭</option></select></label>
+        <label>音量均衡<select id="level-mode" class="pill-select"><option value="off">关闭</option><option value="on">开启</option></select></label>
+        <p>预加载会提前请求下一首。音量均衡只在播放时压低过响的片段，不影响下载文件。</p>
+      </section>
+      <section class="pref-section settings-only">
+        <h3>显示</h3>
+        <label>列表密度<select id="list-density" class="pill-select"><option value="normal">标准</option><option value="compact">紧凑</option></select></label>
+        <label>界面动效<select id="motion" class="pill-select"><option value="system">跟随系统</option><option value="reduce">减少动效</option></select></label>
+      </section>
+      <section class="pref-section settings-only">
+        <h3>应用</h3>
+        <label class="auto-upd" title="启动后自动静默检查新版本"><input id="update-auto" type="checkbox" checked><span class="auto-upd-track" aria-hidden="true"></span><span class="auto-upd-text">启动时检查更新</span></label>
+        <div class="pref-about">qsyy <span id="app-version" class="app-version"></span> <button id="ob-replay" class="foot-mini-btn" type="button" title="重新查看首次使用引导">使用引导</button> <button id="check-update" class="update-btn" title="对比 GitHub 最新 Release 检查更新">检查更新</button></div>
+      </section>
+      <div class="pref-footer"><span role="status" id="pref-status">更改自动保存到本机</span><button id="pref-reset" class="settings-only">恢复默认</button><button class="download-only" id="open-history">下载记录</button></div>
+    </div>
+  </dialog>
+  <div id="space-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="space-title">
+    <div class="modal-card space-card">
+      <div class="modal-title" id="space-title">缓存空间<button id="space-close" class="btn ghost">关闭</button></div>
+      <div id="space-content" aria-live="polite"></div>
+    </div>
+  </div>
   <div id="downloads-panel" class="panel hidden">
-    <header>下载任务 <button id="close-downloads" class="panel-close"><svg class="ic" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg></button></header>
+    <header>下载任务 <small id="batch-progress" role="status"></small><button id="close-downloads" class="panel-close"><svg class="ic" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg></button></header>
+    <div class="download-controls">
+      <span id="downloads-summary" role="status">暂无排队任务</span>
+      <button type="button" id="downloads-toggle" class="btn ghost" title="正在写入的歌曲会先完成">暂停队列</button>
+    </div>
+    <div id="transfer-progress" class="hidden"></div>
+    <div class="history-tools">
+      <input id="history-query" type="search" placeholder="搜索歌名、歌手、专辑" aria-label="搜索下载记录">
+      <select id="history-status" class="pill-select" aria-label="下载状态">
+        <option value="">全部</option><option value="active">进行中</option><option value="paused">已暂停</option><option value="waiting">等待缓存</option>
+        <option value="completed">已完成</option><option value="failed">失败</option>
+      </select>
+      <button id="history-clear" class="btn ghost">清除已完成</button>
+    </div>
     <div id="download-list" class="panel-body"></div>
   </div>
 
   <div id="lyrics-panel" class="panel lyrics-panel hidden">
     <header>
       <span id="lyrics-title">歌词</span>
-      <span class="lyrics-tools" title="歌词时间轴偏移；只影响这首歌">
-        <button id="lyric-offset-down" class="lyric-offset-btn" type="button" title="歌词提前 0.5 秒">−</button>
-        <span id="lyric-offset-label" class="lyric-offset-label">0.0s</span>
-        <button id="lyric-offset-up" class="lyric-offset-btn" type="button" title="歌词延后 0.5 秒">＋</button>
-        <button id="lyric-offset-reset" class="lyric-offset-reset" type="button" title="恢复这首歌的默认偏移">重置</button>
-        <button id="lyric-match-btn" class="lyric-offset-reset" type="button" title="从社区 TTML 库手动匹配这首歌的逐字歌词">匹配歌词</button>
-      </span>
       <button id="lyrics-close" class="panel-close"><svg class="ic" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
     </header>
+    <div class="lyric-controls">
+      <div class="lyric-source-row">
+        <span id="lyric-source"></span>
+        <button id="lyric-auto" class="lyric-offset-reset hidden" type="button">恢复自动</button>
+        <button id="lyric-match-btn" class="lyric-offset-reset" type="button" aria-expanded="false" aria-controls="lyric-match-pop">匹配歌词</button>
+      </div>
+      <div class="lyric-options">
+      <span class="lyrics-tools" title="歌词时间轴偏移；只影响这首歌">
+        <button id="lyric-offset-down" class="lyric-offset-btn" type="button" title="歌词提前 0.1 秒">−</button>
+        <span id="lyric-offset-label" class="lyric-offset-label">0.00s</span>
+        <button id="lyric-offset-up" class="lyric-offset-btn" type="button" title="歌词延后 0.1 秒">＋</button>
+        <button id="lyric-offset-reset" class="lyric-offset-reset" type="button" title="恢复这首歌的默认偏移">重置</button>
+      </span>
+      <span class="lyric-layers">
+        <button class="lyric-offset-reset" data-layer="cn" type="button" aria-pressed="true">翻译</button>
+        <button class="lyric-offset-reset" data-layer="roman" type="button" aria-pressed="true">音译</button>
+        <button class="lyric-offset-reset" data-layer="bg" type="button" aria-pressed="true">和声</button>
+      </span>
+      </div>
+    </div>
     <div id="lyric-match-pop" class="lyric-match-pop hidden">
       <div class="lyric-match-head">
         <input id="lyric-match-input" type="text" placeholder="歌名（可加歌手）…" autocomplete="off">
         <button id="lyric-match-go" type="button">搜索</button>
       </div>
-      <div id="lyric-match-list" class="lyric-match-list"></div>
-      <div class="lyric-match-foot">来自 amll-ttml-db 社区库（CC0）· 选中后覆盖这首歌的歌词缓存</div>
+      <div id="lyric-match-list" class="lyric-match-list" aria-live="polite"></div>
+      <div class="lyric-match-foot">来自 amll-ttml-db 社区库（CC0）· 点击候选预览</div>
     </div>
+    <button id="lyric-follow" class="hidden" type="button"><svg class="ic" viewBox="0 0 24 24"><path d="M4 12h16M8 6h8m-8 12h8"/></svg>回到当前行</button>
     <div id="lyrics-body" class="panel-body lyrics-body">
       <div id="lyrics-empty" class="lyrics-empty">播放一首歌来查看歌词</div>
+      <button type="button" class="lyric-offset-reset hidden" id="lyric-retry">重新加载</button>
       <div id="lyrics-lines" class="lyrics-lines"></div>
     </div>
   </div>
@@ -315,7 +418,7 @@
     </div>
   </div>
 
-  <div id="np" class="np" aria-hidden="true">
+  <div id="np" class="np" aria-hidden="true" inert>
     <div id="np-bg" class="np-bg"></div>
     <div class="np-shell">
       <header class="np-head">
@@ -332,7 +435,7 @@
           </div>
           <div class="np-progress">
             <span class="np-time" id="np-cur">0:00</span>
-            <div class="seekbar np-seek" id="np-seek" title="拖动快进 / 快退">
+            <div class="seekbar np-seek" id="np-seek" role="slider" aria-label="播放进度" aria-valuemin="0">
               <div class="rail"></div>
               <div class="buffer" id="np-buffer"></div>
               <div class="fill" id="np-fill"></div>
@@ -341,26 +444,39 @@
             <span class="np-time" id="np-dur">0:00</span>
           </div>
           <div class="np-controls">
-            <button id="np-shuffle" class="np-btn mode" title="随机播放"><svg class="ic" viewBox="0 0 24 24"><path d="M3 7h3.5c5.5 0 8.5 10 14 10H21M3 17h3.5c2.2 0 3.9-1.5 5.2-3.2M12.4 10.1C13.7 8.5 15.4 7 17.5 7H21M18.5 4.5L21 7l-2.5 2.5M18.5 14.5L21 17l-2.5 2.5"/></svg></button>
-            <button id="np-prev" class="np-btn" title="上一首"><svg class="ic" viewBox="0 0 24 24"><path d="M18 6v12L8.5 12zM6 5.5v13"/></svg></button>
+            <button id="np-shuffle" class="np-btn mode" title="随机播放（S）"><svg class="ic" viewBox="0 0 24 24"><path d="M3 7h3.5c5.5 0 8.5 10 14 10H21M3 17h3.5c2.2 0 3.9-1.5 5.2-3.2M12.4 10.1C13.7 8.5 15.4 7 17.5 7H21M18.5 4.5L21 7l-2.5 2.5M18.5 14.5L21 17l-2.5 2.5"/></svg></button>
+            <button id="np-prev" class="np-btn" title="上一首（⌘ / Ctrl + ←）"><svg class="ic" viewBox="0 0 24 24"><path d="M18 6v12L8.5 12zM6 5.5v13"/></svg></button>
             <button id="np-play" class="np-play" title="播放/暂停"><svg class="ic solid" viewBox="0 0 24 24"><path d="M8 5.5v13l10-6.5z"/></svg></button>
-            <button id="np-next" class="np-btn" title="下一首"><svg class="ic" viewBox="0 0 24 24"><path d="M6 6v12l9.5-6zM18 5.5v13"/></svg></button>
+            <button id="np-next" class="np-btn" title="下一首（⌘ / Ctrl + →）"><svg class="ic" viewBox="0 0 24 24"><path d="M6 6v12l9.5-6zM18 5.5v13"/></svg></button>
             <button id="np-repeat" class="np-btn mode" title="循环模式"><svg class="ic" viewBox="0 0 24 24"><path d="M4 12V9a3 3 0 0 1 3-3h13m0 0l-3-3m3 3l-3 3M20 12v3a3 3 0 0 1-3 3H4m0 0l3 3m-3-3l3-3"/></svg></button>
           </div>
         </section>
         <section class="np-right">
-          <div class="np-lyrics-cap">歌词</div>
           <div id="np-lyrics-host" class="np-lyrics-host"></div>
         </section>
       </div>
     </div>
   </div>
 
-  <div id="cover-expander" class="cover-expander" aria-hidden="true">
+  <div id="cover-expander" class="cover-expander" aria-hidden="true" inert>
     <img id="ce-art" class="ce-art" alt="">
     <div class="ce-meta"><div id="ce-title" class="ce-title"></div><div id="ce-artist" class="ce-artist"></div></div>
     <button id="ce-close" class="ce-close" title="关闭 (Esc)">✕</button>
   </div>
+
+  <dialog id="music-directory" aria-labelledby="directory-title">
+    <div class="directory-head">
+      <strong id="directory-title">浏览当前列表</strong>
+      <button type="button" id="directory-close" class="panel-close" aria-label="关闭浏览">✕</button>
+    </div>
+    <div id="directory-tools">
+      <button type="button" data-kind="artist" aria-pressed="true">歌手</button>
+      <button type="button" data-kind="album" aria-pressed="false">专辑</button>
+      <input type="search" id="directory-query" autocomplete="off" aria-label="筛选歌手或专辑" maxlength="120">
+    </div>
+    <div id="directory-status" role="status"></div>
+    <div id="directory-items"></div>
+  </dialog>
 
   <div id="cmdk" class="cmdk hidden" aria-hidden="true">
     <div class="cmdk-card" role="dialog" aria-modal="true" aria-label="命令面板">
@@ -448,17 +564,27 @@
     </div>
   </div>
 
-  <div id="toasts" class="toasts"></div>
+  <div id="toasts" class="toasts" role="status" aria-live="polite"></div>
 </div>
 <script src="/js/core.js"></script>
 <script src="/js/cover-theme.js"></script>
+<script src="/js/track-search.js"></script>
 <script src="/js/data.js"></script>
+<script src="/js/cache-status.js"></script>
+<script src="/js/windowed-list.js"></script>
 <script src="/js/ordering.js"></script>
 <script src="/js/effects.js"></script>
 <script src="/js/equalizer.js"></script>
 <script src="/js/library.js"></script>
 <script src="/js/export.js"></script>
+<script src="/js/queue.js"></script>
+<script src="/js/management.js"></script>
+<script src="/js/playback-source.js"></script>
+<script src="/js/lyric-sync.js"></script>
+<script src="/js/search-ui.js"></script>
+<script src="/js/seekbar.js"></script>
 <script src="/js/player.js"></script>
+<script src="/js/preferences.js"></script>
 <script src="/js/sleep-timer.js"></script>
 <script src="/js/command-palette.js"></script>
 <script src="/js/onboarding.js"></script>

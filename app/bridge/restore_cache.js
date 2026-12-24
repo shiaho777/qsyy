@@ -15,6 +15,7 @@ const os = require('os');
 const path = require('path');
 const { randomUUID } = require('node:crypto');
 const { spawn } = require('child_process');
+const { normalizeCacheQuality: normalizeQuality, validateDownloadSource } = require('./lib/restore-input');
 const { decodeSpadeA, decryptMp4 } = require('./lib/cenc');
 
 // Detached children are re-parented to launchd/init when the server dies
@@ -58,9 +59,12 @@ function parseArgs(argv) {
   return args;
 }
 
-function normalizeQuality(value) {
-  const key = String(value || '').trim().toLowerCase();
-  return ({ standard: 'medium', 'hi-res': 'hi_res', hires: 'hi_res', flac: 'lossless' })[key] || key;
+function entryFields(parts, entry) {
+  const hiRes = parts.slice(-2).join('_') === 'hi_res';
+  return {
+    kind: parts.at(hiRes ? -3 : -2),
+    entryQuality: normalizeQuality(entry.info?.quality || (hiRes ? 'hi_res' : parts.at(-1))),
+  };
 }
 
 const QUALITY_RANK = ['lossless', 'hi_res', 'spatial', 'highest', 'higher', 'medium', 'default'];
@@ -101,14 +105,11 @@ function readCandidates(env, trackId, requestedQuality) {
   for (const key of env.getKeys()) {
     const parts = String(key).split('_');
     if (parts.length < 3) continue;
-    const kind = parts[parts.length - 2];
-    const entryQuality = parts[parts.length - 1];
     const entry = parseEntry(env.get(key));
     if (!entry?.chunkId || String(entry?.info?.trackId || '') !== String(trackId)) continue;
     candidates.push({
       key,
-      kind,
-      entryQuality,
+      ...entryFields(parts, entry),
       chunkId: entry.chunkId,
       size: Number(entry.size) || 0,
       bitrate: Number(entry.info?.bitrate) || 0,
@@ -116,6 +117,7 @@ function readCandidates(env, trackId, requestedQuality) {
     });
   }
   candidates.sort((left, right) => {
+    if (left.isPreview !== right.isPreview) return left.isPreview ? 1 : -1;
     const byFull = (left.kind === 'F' ? 1 : 0) - (right.kind === 'F' ? 1 : 0);
     if (byFull !== 0) return -byFull;
     const byQuality = qualityScore(requestedQuality, left.entryQuality)
@@ -176,12 +178,19 @@ function inspectChunk(cacheDir, chunkId, expectedSize) {  const file = path.join
   };
 }
 
+function bestReadyCandidate(candidates, dir) {
+  candidates.sort((a, b) =>
+    Number(a.isPreview) - Number(b.isPreview)
+    || Number(b.kind === 'F') - Number(a.kind === 'F')
+    || qualityScore('auto', b.entryQuality) - qualityScore('auto', a.entryQuality)
+    || b.size - a.size);
+  return candidates.find(c => c.size && inspectChunk(dir, c.chunkId, c.size).ready);
+}
+
 function scanSnapshot(args) {
   const lmdb = require(args['lmdb-module']);
   const env = lmdb.open({ path: args.snapshot, readOnly: true, useVersions: false });
   try {
-    // full sweep: every ready chunk in the client cache, best candidate per
-    // track (完整 kind=F 优先,同曲取最大体积)——「同步汽水音乐缓存为库」用
     if (args['scan-all']) {
       const byTrack = new Map();
       for (const key of env.getKeys()) {
@@ -194,8 +203,7 @@ function scanSnapshot(args) {
         if (!byTrack.has(trackId)) byTrack.set(trackId, []);
         byTrack.get(trackId).push({
           key,
-          kind: parts[parts.length - 2],
-          entryQuality: parts[parts.length - 1],
+          ...entryFields(parts, entry),
           chunkId: entry.chunkId,
           size: Number(entry.size) || 0,
           isPreview: entry.info?.isPreview === true,
@@ -204,11 +212,8 @@ function scanSnapshot(args) {
       }
       const result = {};
       for (const [trackId, candidates] of byTrack) {
-        const full = candidates.filter(c => c.kind === 'F');
-        const best = (full.length ? full : candidates).sort((a, b) => b.size - a.size)[0];
-        if (best && best.size && inspectChunk(args['cache-dir'], best.chunkId, best.size).ready) {
-          result[trackId] = { ...best, ready: true };
-        }
+        const best = bestReadyCandidate(candidates, args['cache-dir']);
+        if (best) result[trackId] = { ...best, ready: true };
       }
       return { batch: result };
     }
@@ -224,8 +229,7 @@ function scanSnapshot(args) {
         const trackId = String(entry?.info?.trackId || '');
         if (!byTrack.has(trackId)) continue;
         byTrack.get(trackId).push({
-          kind: parts[parts.length - 2],
-          entryQuality: parts[parts.length - 1],
+          ...entryFields(parts, entry),
           chunkId: entry.chunkId,
           size: Number(entry.size) || 0,
           isPreview: entry.info?.isPreview === true,
@@ -233,11 +237,8 @@ function scanSnapshot(args) {
       }
       const result = {};
       for (const [trackId, candidates] of byTrack) {
-        const full = candidates.filter(c => c.kind === 'F');
-        const best = (full.length ? full : candidates).sort((a, b) => b.size - a.size)[0] || null;
-        result[trackId] = best
-          ? { ...best, ready: Boolean(best.size) && inspectChunk(args['cache-dir'], best.chunkId, best.size).ready }
-          : null;
+        const best = bestReadyCandidate(candidates, args['cache-dir']);
+        result[trackId] = best ? { ...best, ready: true } : null;
       }
       return { batch: result };
     }
@@ -287,22 +288,17 @@ function restoreAllSnapshot(args) {
       if (!trackId) continue;
       if (!byTrack.has(trackId)) byTrack.set(trackId, []);
       byTrack.get(trackId).push({
-        kind: parts[parts.length - 2],
-        entryQuality: parts[parts.length - 1],
+        ...entryFields(parts, entry),
         chunkId: entry.chunkId,
         size: Number(entry.size) || 0,
         isPreview: entry.info?.isPreview === true,
         encryption: encryptionOf(entry),
       });
     }
-    const rank = q => { const i = QUALITY_RANK.indexOf(q); return i < 0 ? QUALITY_RANK.length : i; };
     const picks = [];
     for (const [trackId, candidates] of byTrack) {
-      const full = candidates.filter(c => c.kind === 'F');
-      // 完整条目优先;同档按音质序(QUALITY_RANK),再按体积兜底
-      const best = (full.length ? full : candidates)
-        .sort((a, b) => rank(a.entryQuality) - rank(b.entryQuality) || b.size - a.size)[0];
-      if (best && best.size && inspectChunk(cacheDir, best.chunkId, best.size).ready) {
+      const best = bestReadyCandidate(candidates, cacheDir);
+      if (best) {
         picks.push({ trackId, ...best });
       }
     }
@@ -404,7 +400,7 @@ async function main() {
   const lmdbModule = args['lmdb-module'];
   const requestedQuality = normalizeQuality(args.quality);
   const audioUrls = asUrlList(args['audio-url']);
-  const waitMs = Number(args['wait-ms']) || 120000;
+  const waitMs = args['wait-ms'] === '0' ? 0 : Number(args['wait-ms']) || 120000;
   if (!cacheDir || !outputDir || !lmdbModule) throw new Error('cache-dir, output-dir and lmdb-module are required');
 
   fs.mkdirSync(outputDir, { recursive: true });
@@ -424,6 +420,12 @@ async function main() {
     const result = await scanWithRetry(scanArgs);
     const best = result?.candidates?.[0];
     if (best) {
+      try {
+        if (args.download) validateDownloadSource(requestedQuality, { quality: best.entryQuality, isPreview: best.isPreview });
+      } catch (e) {
+        emit({ ok: false, error: e.message });
+        return;
+      }
       const extension = /M4A|NDSH/i.test(best.brand || '') ? 'm4a' : 'mp4';
       const target = path.join(outputDir, `.qsyy-restore-${randomUUID()}.${extension}`);
       const source = path.join(cacheDir, `${best.chunkId}.bin`);
@@ -446,6 +448,10 @@ async function main() {
     }
     if (Date.now() - startedAt >= waitMs) break;
     await new Promise(resolve => setTimeout(resolve, 2000));
+  }
+  if (waitMs === 0) {
+    emit({ ok: false, error: requestedQuality === 'auto' ? '没有完整缓存，无法下载试听片段' : '没有指定音质的完整缓存，请改选「自动匹配缓存」或先缓存对应音质' });
+    return;
   }
   emit({ ok: false, error: `No matching resourceId or chunkId for track ${scanArgs['track-id'] || '(url match)'} (${requestedQuality})` });
 }

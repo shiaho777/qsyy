@@ -112,9 +112,9 @@ async function initUpdateNotices(local) {
   }
   if (ls.get('update-auto', true) === false) return;
   setTimeout(async () => {
-    if (blocked()) return;
+    if (blocked() || ls.get('update-auto', true) === false) return;
     const rel = await fetchLatestRelease();
-    if (!rel || blocked()) return;
+    if (!rel || blocked() || ls.get('update-auto', true) === false) return;
     const ver = rel.version || String(rel.tag || '').replace(/^v/, '');
     if (compareVersions(ver, local) <= 0) return;
     if (ls.get('update-skip', '') === ver) return; // 跳过此版本:不再自动弹
@@ -196,7 +196,7 @@ setInterval(loadStats, 10 * 60 * 1000);
   setTimeout(() => document.body.classList.remove('booting'), 800);
   // AudioContext 被系统挂起(如蓝牙断连)时的兜底:任何点击/按键都尝试恢复
   ['pointerdown', 'keydown'].forEach(evt => document.addEventListener(evt, () => {
-    if (audioCtx?.state === 'suspended') audioCtx.resume().then(startEqLoop).catch(() => {});
+    if (audioCtx?.state === 'suspended' || audioCtx?.state === 'interrupted') audioCtx.resume().then(startEqLoop).catch(() => {});
   }, { passive: true }));
   updateModeButtons();
   // mobile: sidebar drawer toggle (elements only visible under 720px)
@@ -204,8 +204,20 @@ setInterval(loadStats, 10 * 60 * 1000);
   const backdrop = $('sidebar-backdrop');
   const setDrawer = open => {
     sidebar?.classList.toggle('open', open);
+    $('sidebar-toggle').setAttribute('aria-expanded', String(open));
+    sidebar.inert = npOpen || (!open && mobile.matches);
+    if (open) sidebar.querySelector('button')?.focus();
+    else if (mobile.matches && sidebar.contains(document.activeElement)) $('sidebar-toggle').focus();
     backdrop?.classList.toggle('show', open);
   };
+  const mobile = matchMedia('(max-width: 720px)');
+  mobile.addEventListener('change', () => setDrawer(false));
+  setDrawer(false);
+  document.addEventListener('keydown', e => {
+    if (e.key !== 'Escape' || !sidebar.classList.contains('open') || document.querySelector('dialog[open], .modal:not(.hidden), #cmdk:not(.hidden), #onboarding:not(.hidden)')) return;
+    e.preventDefault();
+    setDrawer(false);
+  }, true);
   if ($('sidebar-toggle')) $('sidebar-toggle').onclick = () => setDrawer(!sidebar?.classList.contains('open'));
   if ($('nav-recommend')) $('nav-recommend').onclick = () => { setDrawer(false); openRecommend(); };
   if ($('nav-listening')) $('nav-listening').onclick = () => { setDrawer(false); openListeningMode(); };
@@ -217,7 +229,10 @@ setInterval(loadStats, 10 * 60 * 1000);
   startProgressStream();
   fetch('/api/effects').then(r => r.json()).then(r => {
     if (Array.isArray(r?.effects) && r.effects.length) {
-      state.trackEffects = state.trackEffects.length ? state.trackEffects : r.effects;
+      if (!state.trackEffects.length) {
+        state.trackEffects = r.effects;
+        if (state.effect && audioCtx && !state.effectOn && r.effects.some(f => f.key === state.effect)) applyEffect(state.effect);
+      }
       renderFxOptions();
     }
   }).catch(() => {});
@@ -234,7 +249,7 @@ setInterval(loadStats, 10 * 60 * 1000);
   const autoChk = $('update-auto');
   if (autoChk) {
     autoChk.checked = ls.get('update-auto', true) !== false;
-    autoChk.onchange = () => ls.set('update-auto', autoChk.checked);
+    autoChk.onchange = () => { $('pref-status').textContent = ls.set('update-auto', autoChk.checked) ? '已保存到本机' : '无法保存，仅本次生效'; };
   }
   // 更新弹窗按钮
   const updModal = $('update-modal');
@@ -438,23 +453,16 @@ setInterval(loadStats, 10 * 60 * 1000);
     loadStats();
     loadAppVersion().then(v => initUpdateNotices(v));
     loadMe().catch(() => {});
-    // 首页是官方推荐流，和汽水一样先出推荐；歌单/缓存库仍从侧栏进入。
-    try { await openRecommend(); } catch (_) {}
-    try { await loadPlaylists(true, true, false); } catch (_) {}
+    try { await loadPlaylists(true); } catch (_) {}
     if (!state.current) {
       const r = await fetch('/api/store/sets').then(x => x.json()).catch(() => null);
       const sets = r?.sets || [];
       const preferred = ls.get('storeView', '');
       const pick = sets.find(s => s.name === preferred) || sets.find(s => s.active) || sets[0];
-      if (pick) await openStoreView(pick.name);
+      if (pick && !state.current && !state.storeView) await openStoreView(pick.name);
+      else if (!state.current && !state.storeView) showWelcome();
     }
-    if (!restoreQueue()) {
-      const saved = ls.get('lastTrack', null);
-      // queue restore happens after playlist loads in openPlaylist resume path
-      if (!saved) { /* nothing */ }
-    } else {
-      startCurrent(false);
-    }
+    try { await restoreQueue(); } catch (_) { toast('暂时无法恢复上次的播放队列', 'err'); }
   } catch (e) {
     $('tracks').innerHTML = `<div class="empty">${ICONS.warn}<br>加载失败:${esc(e.message)}<br>试试从侧栏打开一个歌单或缓存库</div>`;
   }

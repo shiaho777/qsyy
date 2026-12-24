@@ -1,5 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import vm from 'node:vm';
 import {
   parseFlowType, sceneNameOf, normalizeDiscoverItem, normalizeDiscoverItems,
   normalizeRadioTracks, exposureIds,
@@ -90,4 +92,64 @@ test('exposureIds 只留 id 且截到最近 60', () => {
   assert.equal(ids.length, 60);
   assert.equal(ids[0], '10');
   assert.equal(ids[59], '69');
+});
+
+function feedHarness(api) {
+  const state = { mainMode: 'recommend', feed: [], feedMode: '', feedType: 1, sceneModes: [], queue: [] };
+  const ctx = vm.createContext({
+    state, api, URLSearchParams,
+    document: { querySelectorAll: () => [], querySelector: () => null },
+    $: () => null,
+    setMainMode: mode => { state.mainMode = mode; },
+    audio: { play: () => { throw new Error('unexpected autoplay'); } },
+    ensureGraph() {}, openNowPlaying() {},
+    setQueue: () => { throw new Error('unexpected queue replacement'); },
+  });
+  vm.runInContext(fs.readFileSync(new URL('./public/js/data.js', import.meta.url), 'utf8'), ctx);
+  ctx.api = api;
+  ctx.renderFeed = () => { ctx.renders = (ctx.renders || 0) + 1; };
+  return ctx;
+}
+
+test('a late recommendation cannot redraw another view', async () => {
+  let finish;
+  const ctx = feedHarness(() => new Promise(resolve => { finish = resolve; }));
+  const pending = ctx.loadFeed();
+  ctx.state.mainMode = 'playlist';
+  finish({ items: [{ id: 'old' }] });
+  await pending;
+  assert.equal(ctx.renders || 0, 0);
+});
+
+test('same-scene requests share one feed load', async () => {
+  let calls = 0, finish;
+  const ctx = feedHarness(() => { calls++; return new Promise(resolve => { finish = resolve; }); });
+  const a = ctx.loadFeed(true);
+  const b = ctx.loadFeed(true);
+  finish({ items: [{ id: 'one' }] });
+  await a;
+  assert.equal(calls, 1);
+  await b;
+  assert.equal(ctx.state.feed[0].id, 'one');
+});
+
+test('opening recommendations preserves playback and resets a scene filter', async () => {
+  const ctx = feedHarness(async () => ({ items: [{ id: 'new' }] }));
+  ctx.state.feedMode = 'familiar';
+  ctx.state.feed = [{ id: 'scene' }];
+  const queue = [{ id: 'playing' }];
+  ctx.state.queue = queue;
+  await ctx.openRecommend();
+  assert.equal(ctx.state.feedMode, '');
+  assert.equal(ctx.state.feed[0].id, 'new');
+  assert.equal(ctx.state.queue, queue);
+});
+
+test('opening a scene displays recommendations without starting playback', async () => {
+  const ctx = feedHarness(async () => ({ items: [{ id: 'scene' }] }));
+  ctx.state.mainMode = 'listening';
+  await ctx.openSceneFeed('fresh');
+  assert.equal(ctx.state.mainMode, 'recommend');
+  assert.equal(ctx.state.feedMode, 'fresh');
+  assert.equal(ctx.state.feed[0].id, 'scene');
 });

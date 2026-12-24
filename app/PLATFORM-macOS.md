@@ -171,6 +171,9 @@ app/
 | `GET /api/effects` · `/api/effects/:key` · `/api/effect-config?url=` | 音效目录 / 预置 DSP 链 / 智能音效配置 |
 | `GET /api/cover?url=` | 封面图代理 |
 | `POST /api/download` · `GET /api/downloads` | 下载任务(转码格式 / 音质可选) |
+| `POST /api/downloads/batch` | 批量加入导出队列，每次最多 500 首 |
+| `POST /api/downloads/control` | 通过 `action` 暂停排队（`pause`）或继续处理（`resume`） |
+| `POST /api/downloads/verify` | 按 `jobId` 校验导出文件的大小和 SHA-256 |
 | `GET /api/progress-stream` · `/api/progress` | 增量缓存进度(SSE 脏门控 / 轮询) |
 | `GET /api/events` | 下载任务事件流(SSE,push-on-change) |
 | `GET /api/monitor/:trackId` | 长轮询(≤120s):等用户在官方客户端播放出缓存 |

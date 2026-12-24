@@ -4,6 +4,7 @@
 // the local LunaCacheV2 cache, and download/convert with the existing chain.
 //
 //   node app/standalone/server.mjs   →  http://127.0.0.1:18790
+import { createLyricPicks } from './lyric-picks.mjs';
 import http from 'node:http';
 import https from 'node:https';
 import fs from 'node:fs';
@@ -33,12 +34,17 @@ import { zipBuildStream, zipParse } from './zip.mjs';
 import { createPlayerControlHub } from './player-control.mjs';
 import { parseTtmlIndex, matchTtmlEntry, searchTtmlEntries, isSafeTtmlFile, ttmlIndexUrls, ttmlFileUrls, hasWordTimings } from './ttml-db.mjs';
 import { buildFoliaLyricPayload } from './lyric-api.mjs';
+import { transferFile, streamRequest, cacheTarget } from './cache-transfer.mjs';
+import { serveStream } from './audio-stream.mjs';
+import { libraryOverview, hasOtherCopy, removeLibraryTracks, prunePlaylists } from './library-tools.mjs';
+import { downloadKey, downloadRecords, saveJson } from './download-records.mjs';
+import { createStatusReader, createDownloadQueue } from './work-queues.mjs';
 import { markChorus } from './chorus.mjs';
-import { normalizeDiscoverItems, normalizeRadioTracks, exposureIds } from './discover.mjs';
+import { normalizeDiscoverItems, normalizeRadioTracks } from './discover.mjs';
 
 const require = createRequire(import.meta.url);
 const { RestoreService } = require('../bridge/lib/restore-service.js');
-const { decodeCover, normalizeRestoreInput } = require('../bridge/lib/restore-input.js');
+const { decodeCover, normalizeRestoreInput, normalizeCacheQuality, validateDownloadSource } = require('../bridge/lib/restore-input.js');
 const { DownloadEventBus } = require('../bridge/lib/events.js');
 const { createLogger } = require('../bridge/lib/logger.js');
 const { createRuntimeResolver } = require('../bridge/lib/runtime.js');
@@ -51,7 +57,7 @@ const PORT = Number(process.env.QSYY_PORT || process.env.SODA_APP_PORT || 18790)
 // phones / tablets (Android, iOS, any browser) can open the same UI.
 const HOST = process.env.QSYY_HOST || '127.0.0.1';
 const API_BASE = 'https://api.qishui.com';
-const CACHE_DIR = process.env.QSYY_CACHE_DIR
+const CACHE_DIR = process.env.QSYY_CACHE_DIR || process.env.QISHUI_CACHE_DIR
   || (CLIENT_DATA.cache ? path.join(CLIENT_DATA.cache, 'LunaCacheV2') : '');
 const DOWNLOAD_DIR = process.env.QSYY_DOWNLOAD_DIR || path.join(os.homedir(), 'Downloads', 'qsyy');
 const COOKIES_DB = process.env.QSYY_COOKIES_DB || CLIENT_DATA.cookies;
@@ -367,10 +373,10 @@ const cdnAgent = new https.Agent({ keepAlive: true, maxSockets: 32 });
 const apiGetCache = new Map(); // key → { status, json, at }
 const API_GET_CACHE_MAX = 60;
 
-function upstream(pathname, search = '', method = 'GET', body = null, ttlMs = 0) {
+function upstream(pathname, search = '', method = 'GET', body = null, ttlMs = 0, fresh = false) {
   return new Promise(resolveOuter => {
     const cacheKey = method === 'GET' && ttlMs > 0 ? `${pathname}?${search}` : null;
-    if (cacheKey) {
+    if (cacheKey && !fresh) {
       const hit = apiGetCache.get(cacheKey);
       if (hit && Date.now() - hit.at < ttlMs) { resolveOuter(hit); return; }
     }
@@ -495,6 +501,7 @@ function scanIsReusable(value) {
 // from an older snapshot are re-scanned once when explicitly probed.
 function runScan(extraArgs) {
   const key = scanKey(extraArgs);
+  const batch = extraArgs[0] === '--track-ids';
   const cached = scanCache.get(key);
   if (cached && scanIsReusable(cached.value) && Date.now() - cached.at < SCAN_CACHE_TTL) return Promise.resolve(cached.value);
   if (scanCache.size > 400) {
@@ -511,7 +518,7 @@ function runScan(extraArgs) {
   // result is cached like a real scan so playlist polling does not retry.
   if (!nodeChildLaunch() || !CACHE_DIR) {
     const empty = { candidates: [], batch: {} };
-    scanCache.set(key, { at: Date.now(), value: empty });
+    if (!batch) scanCache.set(key, { at: Date.now(), value: empty });
     return Promise.resolve(empty);
   }
   const promise = (async () => {
@@ -566,7 +573,7 @@ function runScan(extraArgs) {
   promise.then(
     value => {
       scanInflight.delete(key);
-      if (value !== null && scanIsReusable(value)) scanCache.set(key, { at: Date.now(), value });
+      if (!batch && value !== null && scanIsReusable(value)) scanCache.set(key, { at: Date.now(), value });
     },
     () => scanInflight.delete(key),
   );
@@ -591,7 +598,12 @@ setInterval(() => {
 
 
 const scanTrack = trackId => runScan(['--track-id', String(trackId)]);
-const scanTracks = trackIds => runScan(['--track-ids', trackIds.join(',')]);
+const scanTracks = createStatusReader(ids => {
+  if (!CACHE_DIR || !nodeChildLaunch() || !fs.existsSync(path.join(CACHE_DIR, 'entries.db'))) {
+    return { batch: Object.fromEntries(ids.map(id => [id, null])) };
+  }
+  return runScan(['--track-ids', ids.join(',')]);
+}, { ttl: SCAN_CACHE_TTL });
 
 // Keep one warm scan child pre-forked? Not possible with the snapshot-copy
 // model; instead, pre-warm the snapshot itself at boot so the first scan
@@ -603,7 +615,7 @@ if (CACHE_DIR && nodeChildLaunch()) {
 // ---------------------------------------------------------------- downloads
 
 const restoreService = new RestoreService({
-  runtime: createRuntimeResolver(),
+  runtime: createRuntimeResolver({ env: { ...process.env, QISHUI_CACHE_DIR: CACHE_DIR } }),
   events,
   logger,
   timeoutMs: 180000,
@@ -613,28 +625,39 @@ const restoreService = new RestoreService({
   spawnProcess: (command, args, options) => spawnNodeChild(args, options) || refuseNodeChild(),
 });
 
-const downloadJobs = new Map();
-const jobsHistoryPath = path.join(root, '..', 'debug', 'qsyy-jobs.json');
-try {
-  // one-time rename from the previous history file name
-  const legacyJobs = path.join(root, '..', 'debug', 'standalone-jobs.json');
-  if (!fs.existsSync(jobsHistoryPath) && fs.existsSync(legacyJobs)) fs.renameSync(legacyJobs, jobsHistoryPath);
-} catch (_) {}
-try {
-  const saved = JSON.parse(fs.readFileSync(jobsHistoryPath, 'utf8'));
-  for (const job of Array.isArray(saved) ? saved.slice(-100) : []) {
-    if (job?.jobId) downloadJobs.set(job.jobId, { ...job, frozen: true });
-  }
-} catch (_) {}
+const downloadWakers = new Set();
+let downloadRevision = Date.now();
+function downloadsChanged() {
+  downloadRevision++;
+  persistJobs();
+  for (const wake of downloadWakers) wake();
+}
+
+const downloads = createDownloadQueue(runDownload, { onChange: downloadsChanged });
+const downloadJobs = downloads.jobs;
+const jobsHistoryPath = path.join(DECRYPT_DIR, 'download-jobs.json');
+const records = downloadRecords(path.join(DECRYPT_DIR, 'download-checks'), DOWNLOAD_DIR);
 let jobsSaveTimer = null;
-function persistJobs() {
+try {
+  const legacy = ['qsyy-jobs.json', 'standalone-jobs.json'].map(name => path.join(root, '..', 'debug', name));
+  const file = [jobsHistoryPath, ...legacy].find(name => fs.existsSync(name));
+  if (file) {
+    const saved = JSON.parse(fs.readFileSync(file, 'utf8'));
+    if (Array.isArray(saved)) downloads.restore(saved);
+  }
+} catch {}
+
+function saveJobs() {
   clearTimeout(jobsSaveTimer);
-  jobsSaveTimer = setTimeout(() => {
-    try {
-      fs.mkdirSync(path.dirname(jobsHistoryPath), { recursive: true });
-      fs.writeFileSync(jobsHistoryPath, JSON.stringify([...downloadJobs.values()].slice(-100), null, 1));
-    } catch (_) {}
-  }, 1500);
+  jobsSaveTimer = null;
+  try {
+    saveJson(jobsHistoryPath, [...downloadJobs.values()]);
+    return true;
+  } catch { return false; }
+}
+
+function persistJobs() {
+  if (!jobsSaveTimer) jobsSaveTimer = setTimeout(saveJobs, 500);
 }
 
 function writeLyricsCache(trackId, built) {
@@ -652,7 +675,7 @@ function writeLyricsCache(trackId, built) {
 // Best-effort lyrics for a download job: reuse the on-disk lyrics cache,
 // otherwise resolve via ttnet once. Returns '' when unavailable.
 async function lyricsForDownload(trackId, setParam = '') {
-  const local = readLocalLyrics(trackId, setParam);
+  const local = lyricPicks.read(trackId, setParam) || readLocalLyrics(trackId, setParam);
   if (local?.lrc) return local.lrc;
   const lyricsDir = path.join(DECRYPT_DIR, 'lyrics');
   try {
@@ -678,14 +701,18 @@ function storedM4aIn(dir, trackId) {
     const stat = fs.statSync(file);
     if (!stat.isFile() || stat.size < 1024) return '';
   } catch (_) { return ''; }
+  let meta;
   try {
-    const meta = JSON.parse(fs.readFileSync(path.join(dir, `${trackId}.json`), 'utf8'));
-    if (meta?.preview || meta?.complete === false) return '';
-  } catch (_) {}
-  return file;
+    meta = JSON.parse(fs.readFileSync(path.join(dir, `${trackId}.json`), 'utf8'));
+  } catch (error) {
+    if (error.code !== 'ENOENT') return null;
+  }
+  if (meta?.complete === false && !meta.preview) return null;
+  return { file, quality: normalizeCacheQuality(meta?.quality), isPreview: Boolean(meta?.preview) };
 }
 
-function findStoredM4a(trackId, setName) {
+function findStoredM4a(trackId, setName, requested) {
+  let fallback = null;
   const dirs = [];
   const name = String(setName || '');
   if (setNameOk(name) && !name.startsWith('.')) dirs.push(storeDir(name));
@@ -696,68 +723,105 @@ function findStoredM4a(trackId, setName) {
     const key = path.resolve(dir);
     if (seen.has(key)) continue;
     seen.add(key);
-    const file = storedM4aIn(dir, trackId);
-    if (file) return file;
+    const source = storedM4aIn(dir, trackId);
+    if (!source) continue;
+    if (!source.isPreview && (requested === 'auto' || source.quality === requested)) return source;
+    if (!fallback || fallback.isPreview) fallback = source;
   }
-  return '';
+  return fallback;
 }
 
 async function runDownload(job, coverData) {
-  const { trackId, set } = job;
+  const { trackId, set, requestedQuality } = job;
   if (!/^\d+$/.test(trackId)) throw new Error('歌曲 ID 无效');
-  fs.mkdirSync(DOWNLOAD_DIR, { recursive: true });
-  const stored = findStoredM4a(trackId, set);
-  const input = {
-    ...job, outputDir: DOWNLOAD_DIR,
-    coverData: await downloadCover(trackId, set, coverData),
-  };
-  if (stored) {
-    Object.assign(job, { progress: 40, phase: '导出已缓存音频' });
-    const normalized = normalizeRestoreInput(input);
-    const output = await restoreService.finalizeOutput(stored, normalized);
-    Object.assign(job, { status: 'completed', progress: 100, phase: '下载完成', output });
-    persistJobs();
-    const lyricsText = await lyricsForDownload(trackId, set);
-    if (lyricsText) {
-      try { restoreService.writeLyrics({ ...normalized, lyricsEnabled: true, lyricsText }, output); } catch {}
+  job.lyricFile = lyricPicks.read(trackId, set)?.ttmlFile || '';
+  if (job.batch || job.recovering) {
+    const match = await records.find(job);
+    if (match && (job.batch || match.verifiedAt >= job.createdAt)) {
+      Object.assign(job, match, { skipped: true, status: 'completed', progress: 100, phase: '已跳过相同文件' });
+      return;
     }
-    return;
   }
-  const lyricsText = await lyricsForDownload(trackId, set);
-  const result = await restoreService.restore({ ...input, lyricsEnabled: Boolean(lyricsText), lyricsText }, job.jobId);
-  Object.assign(job, { status: 'completed', progress: 100, phase: '下载完成', output: result.output });
-  persistJobs();
+  Object.assign(job, { phase: '获取专辑封面', progress: 5 });
+  downloadsChanged();
+  fs.mkdirSync(DOWNLOAD_DIR, { recursive: true });
+  const stored = findStoredM4a(trackId, set, requestedQuality);
+  const usable = stored && !stored.isPreview && (requestedQuality === 'auto' || stored.quality === requestedQuality);
+  if (!usable && (!CACHE_DIR || !fs.existsSync(path.join(CACHE_DIR, 'entries.db')))) {
+    if (stored) validateDownloadSource(requestedQuality, stored);
+    throw new Error('没有可用的完整缓存，请先缓存这首歌曲');
+  }
+  const [cover, lyricsText] = await Promise.all([
+    downloadCover(trackId, set, coverData, job.coverUrl), lyricsForDownload(trackId, set),
+  ]);
+  const input = {
+    ...job, outputDir: DOWNLOAD_DIR, quality: requestedQuality,
+    coverData: cover, lyricsEnabled: Boolean(lyricsText), lyricsText,
+    incompleteSource: Boolean(stored?.isPreview),
+  };
+  if (usable) {
+    Object.assign(job, { progress: 40, phase: '导出已缓存音频', quality: stored.quality });
+    downloadsChanged();
+    const normalized = normalizeRestoreInput(input);
+    job.output = await restoreService.finalizeOutput(stored.file, normalized);
+    if (lyricsText) {
+      try { restoreService.writeLyrics(normalized, job.output); }
+      catch { job.warning = '音频已保存，歌词写入失败'; }
+    }
+  } else {
+    const result = await restoreService.restore(input, job.jobId);
+    job.output = result.output;
+    job.quality = result.quality;
+    if (lyricsText && !result.lyrics) job.warning = '音频已保存，歌词写入失败';
+  }
+  Object.assign(job, { progress: 95, phase: '校验导出文件' });
+  downloadsChanged();
+  try { await records.record(job, Boolean(lyricsText)); }
+  catch (error) {
+    if (!job.sha256) throw error;
+    job.warning = [job.warning, '校验记录保存失败'].filter(Boolean).join(' · ');
+  }
+  Object.assign(job, { status: 'completed', progress: 100, phase: '下载完成' });
 }
 
-function startDownload({ trackId, title, artist, album, quality, outputFormat, coverData, set }) {
+function downloadJob({ trackId, title, artist, album, quality, outputFormat, set, coverUrl, batch }) {
   const job = {
     jobId: `app-${Date.now()}-${Math.random().toString(36).slice(2)}`,
-    trackId: String(trackId), title: title || '', artist: artist || '', album: album || '',
-    quality: quality || 'highest', outputFormat: outputFormat || 'source', set: typeof set === 'string' ? set : '',
-    status: 'downloading', progress: 0, phase: '获取专辑封面', error: '', output: '', startedAt: Date.now(),
+    trackId: String(trackId), title: cleanText(title), artist: cleanText(artist), album: cleanText(album),
+    requestedQuality: normalizeCacheQuality(quality) || 'auto', quality: '', outputFormat: outputFormat || 'source', set: typeof set === 'string' ? set : '',
+    progress: 0, error: '', output: '', createdAt: Date.now(), startedAt: Date.now(), batch: batch === true,
   };
-  downloadJobs.set(job.jobId, job);
-  persistJobs();
-  runDownload(job, coverData).catch(error => {
-    Object.assign(job, {
-      status: error?.waiting ? 'waiting' : 'failed', progress: error?.waiting ? 0 : 100,
-      phase: error?.waiting ? '等待缓存生成' : '下载失败', error: error?.message || String(error),
-    });
-    persistJobs();
-  });
+  const url = parseTrustedUrl(coverUrl);
+  if (url && url.href.length <= 2048 && !url.search) job.coverUrl = url.href;
+  job.key = downloadKey(job);
   return job;
 }
 
-// wire event bus into job records by jobId; download activity also flips the
-// dirty flags that gate /api/progress-stream pushes
+async function startDownload(input) {
+  const job = downloadJob(input);
+  if (input.checkDuplicate) {
+    job.lyricFile = lyricPicks.read(job.trackId, job.set)?.ttmlFile || '';
+    const saved = await records.find(job);
+    if (saved) return { duplicate: true, output: path.basename(saved.output) };
+  }
+  if (input.checkDuplicate || input.batch || input.force) {
+    const existing = downloads.existing(job.key);
+    if (existing) return { existing: true, job: existing };
+  } else delete job.key;
+  const started = downloads.submit(job, input.coverData);
+  if (!started) return null;
+  if (input.checkDuplicate || input.force) saveJobs();
+  if (job.batch) await started;
+  return { job };
+}
+
 const progressWakers = new Set();
 const originalPublish = events.publish.bind(events);
 events.publish = (type, input, jobId, payload) => {
   const job = downloadJobs.get(jobId);
-  if (job) Object.assign(job, payload, { jobId });
+  if (job) Object.assign(job, payload, { jobId, status: 'downloading', progress: Math.min(94, payload.progress ?? job.progress) });
   originalPublish(type, input, jobId, payload);
-  persistJobs();
-  for (const wake of progressWakers) wake();
+  if (job) downloadsChanged();
 };
 
 // ---------------------------------------------------------------- streaming
@@ -838,41 +902,6 @@ function decryptForStreaming(trackId) {
   })();
   decryptInflight.set(trackId, promise);
   return promise;
-}
-
-function serveStream(request, response, file) {
-  let stat;
-  try { stat = fs.statSync(file); } catch (_) { response.writeHead(404).end('not found'); return; }
-  const range = request.headers.range;
-  const headers = {
-    'content-type': 'audio/mp4',
-    'accept-ranges': 'bytes',
-    'cache-control': 'no-store',
-  };
-  let start = 0;
-  let end = stat.size - 1;
-  if (range) {
-    const match = range.match(/bytes=(\d*)-(\d*)/);
-    start = match && match[1] ? Number(match[1]) : 0;
-    end = match && match[2] ? Math.min(Number(match[2]), stat.size - 1) : stat.size - 1;
-    if (start > end || start >= stat.size) {
-      response.writeHead(416, { 'content-range': `bytes */${stat.size}` }).end();
-      return;
-    }
-    response.writeHead(206, {
-      ...headers,
-      'content-range': `bytes ${start}-${end}/${stat.size}`,
-      'content-length': end - start + 1,
-    });
-  } else {
-    response.writeHead(200, { ...headers, 'content-length': stat.size });
-  }
-  // 256KB highWaterMark: audio streams ride in larger chunks → fewer syscalls
-  // and fewer buffer allocations per second than the 64KB default
-  const stream = fs.createReadStream(file, { start, end, highWaterMark: 262144 });
-  stream.on('error', () => { try { response.destroy(); } catch (_) {} });
-  response.on('close', () => stream.destroy()); // caller gone → stop reading
-  stream.pipe(response);
 }
 
 function proxyImage(url, response) {
@@ -1006,7 +1035,7 @@ function shutdown(code) {
   removeInstanceFile();
   process.exit(code);
 }
-process.on('exit', () => { killAllChildren(); removeInstanceFile(); });
+process.on('exit', () => { if (jobsSaveTimer) saveJobs(); killAllChildren(); removeInstanceFile(); });
 process.on('SIGTERM', () => shutdown(0));
 process.on('SIGINT', () => shutdown(0));
 
@@ -1220,7 +1249,6 @@ const PASSPORT_HEADERS = {
 };
 
 const qrPending = new Map();
-const driverLog = []; // token → { cookies, device_id, install_id, createdAt }
 const QR_STATE_FILE = path.join(DECRYPT_DIR, 'qr-pending.json');
 
 function persistQrState() {
@@ -1511,19 +1539,6 @@ function readStoreSet(name) {
 function writeStoreSet(name, set) {
   try { fs.writeFileSync(path.join(storeDir(name), 'set.json'), JSON.stringify(set)); } catch (_) {}
 }
-// 从 set.json 的所有歌单里移除曲目 id(keep consistency on remove-track)
-function removeFromStoreSet(name, trackId) {
-  const set = readStoreSet(name);
-  if (!set) return;
-  let changed = false;
-  for (const pl of set.playlists) {
-    const before = pl.songs.length;
-    pl.songs = pl.songs.filter(id => id !== trackId);
-    if (pl.songs.length !== before) changed = true;
-  }
-  if (changed) writeStoreSet(name, set);
-}
-
 // Online playback cache: CDN streams are CENC-encrypted; downloads go into a
 // Downloads go into a persistent, resumable store; once complete we decrypt to
 // a plain M4A (moov first) and keep it — next session the track plays instantly and
@@ -1577,10 +1592,9 @@ const LOCAL_LYRIC_EXTS = ['lrc', 'vtt', 'ttml', 'qrc', 'yrc', 'krc', 'txt'];
 const LOCAL_LYRIC_SUBDIRS = ['', 'lyrics', 'Lyrics', 'lrc', 'LRC'];
 
 function localLyricDirs(setParam) {
-  const dirs = [];
-  if (setParam && setNameOk(setParam) && !setParam.startsWith('.')) dirs.push(storeDir(setParam));
-  dirs.push(STORE_DIR);
-  return [...new Set(dirs.map(dir => path.resolve(dir)))];
+  if (setParam && setNameOk(setParam)) return [storeDir(setParam)];
+  if (setParam === TRANSIENT_STORE) return [path.join(STORES_ROOT, TRANSIENT_STORE)];
+  return setParam ? [] : [STORE_DIR];
 }
 
 function readTextIfSmall(file, maxBytes = 2 * 1024 * 1024) {
@@ -1739,16 +1753,7 @@ async function fetchTtmlLyrics(trackId, meta, { file = '', fresh = false } = {})
   return built;
 }
 
-// Manual match: apply a user-picked community TTML file to a track. Wins over
-// the auto matcher because it overwrites the same on-disk lyrics cache.
-async function applyTtmlFile(trackId, file) {
-  if (!isSafeTtmlFile(file)) return { ok: false, error: 'bad file' };
-  const built = await fetchTtmlLyrics(trackId, null, { file, fresh: true });
-  if (!built) return { ok: false, error: 'fetch-failed' };
-  writeLyricsCache(trackId, built);
-  ttmlMissCache.delete(trackId);
-  return { ok: true, ...built, source: 'ttml-db' };
-}
+const lyricPicks = createLyricPicks(path.join(DECRYPT_DIR, 'lyric-picks'), fetchTtmlLyrics);
 
 // ---------------------------------------------------------------- Folia-compatible lyric API
 // Read-only loopback endpoint mirroring Folia's GET /v1/lyric contract so
@@ -1879,7 +1884,9 @@ const validLyricsPayload = value => Boolean(
 
 function updateNowPlaying(input = {}) {
   const trackId = cleanText(input.trackId).replace(/[^A-Za-z0-9_-]/g, '').slice(0, 128);
-  const changed = trackId !== nowPlayingState.trackId;
+  const set = cleanText(input.set);
+  const changed = trackId !== nowPlayingState.trackId || set !== nowPlayingState.set;
+  nowPlayingState.set = set;
   if (changed) {
     nowPlayingState.trackId = trackId;
     nowPlayingState.title = '';
@@ -1917,7 +1924,7 @@ function updateNowPlaying(input = {}) {
     nowPlayingState.lyrics = markChorus(input.lyrics);
     nowPlayingState.lyricsTrackId = trackId;
   } else if (trackId && nowPlayingState.lyricsTrackId !== trackId) {
-    const local = readLocalLyrics(trackId, cleanText(input.set));
+    const local = lyricPicks.read(trackId, set) || readLocalLyrics(trackId, set);
     const cached = local || readCachedLyrics(trackId);
     if (cached) {
       nowPlayingState.lyrics = markChorus(cached);
@@ -2113,12 +2120,22 @@ async function recordStoreTrack(dir, item) {
 
 function activeStoreName() { return path.basename(STORE_DIR); }
 
+let cacheSession = new AbortController();
+
+function resetCacheJobs() {
+  cacheSession.abort();
+  cacheSession = new AbortController();
+  for (const job of downloadQueue.splice(0)) job.resolve(null);
+  cacheInflight.clear();
+  cacheJobs.clear();
+  for (const wake of progressWakers) wake();
+}
+
 function switchStore(name) {
+  resetCacheJobs();
   STORE_DIR = storeDir(name);
   try { fs.mkdirSync(STORE_DIR, { recursive: true }); } catch (_) {}
   try { fs.writeFileSync(ACTIVE_STORE_FILE, JSON.stringify({ name })); } catch (_) {}
-  downloadQueue.length = 0;
-  cacheJobs.clear();
   storeMeta.clear();
   loadStoreMeta();
 }
@@ -2131,7 +2148,7 @@ const CACHE_IDLE_MS = 25000;
 
 function touchCacheJob(trackId, patch) {
   const id = String(trackId);
-  const prev = cacheJobs.get(id) || { phase: 'queued', progress: 0, error: '' };
+  const prev = (patch.phase !== 'queued' && cacheJobs.get(id)) || { phase: 'queued', progress: 0, error: '' };
   const next = { ...prev, ...patch };
   if (next.phase === 'done' && storeStatus(id)?.complete) cacheJobs.delete(id);
   else cacheJobs.set(id, next);
@@ -2146,8 +2163,8 @@ function progressSnapshot() {
     if (!status) continue;
     const job = cacheJobs.get(id);
     if (!(status.complete || status.progress > 0 || job)) continue;
-    const phase = job?.phase || (status.complete ? 'done' : 'running');
-    all[id] = { ...status, phase, error: job?.error || '' };
+    const phase = job?.phase || (status.complete ? 'done' : 'interrupted');
+    all[id] = { ...status, ...job, phase, error: job?.error || '' };
     if (!status.complete && (phase === 'queued' || phase === 'running')) activeCount += 1;
   }
   for (const [id, job] of cacheJobs) {
@@ -2224,7 +2241,7 @@ async function ensureEffectConfigFile(dir, trackId) {
   } catch (_) { return null; }
 }
 
-async function downloadCover(trackId, set, data) {
+async function downloadCover(trackId, set, data, coverUrl) {
   if (decodeCover(data)) return data;
   const asImage = buf => {
     if (!buf?.length || buf.length > 6 * 1024 * 1024) return '';
@@ -2240,6 +2257,12 @@ async function downloadCover(trackId, set, data) {
       const image = asImage(await fs.promises.readFile(path.join(dir, trackId + '.jpg')));
       if (image) return image;
     } catch {}
+  }
+  if (coverUrl) {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const image = asImage(await downloadImage(coverUrl));
+      if (image) return image;
+    }
   }
   try {
     let resolved = await ttnetResolve(trackId);
@@ -2312,7 +2335,10 @@ function loadStoreMeta() {
       if (!file.endsWith('.json')) continue;
       try {
         const meta = JSON.parse(fs.readFileSync(path.join(STORE_DIR, file), 'utf8'));
-        if (meta?.trackId) storeMeta.set(meta.trackId, meta);
+        if (meta?.trackId) {
+          if (!meta.complete && meta.partialTarget) meta.downloaded = meta.contiguous || 0;
+          storeMeta.set(String(meta.trackId), meta);
+        }
       } catch (_) {}
     }
   } catch (_) {}
@@ -2358,58 +2384,12 @@ async function decryptStoreFile(trackId, dest) {
   }
 }
 
-// Fetch the encrypted CDN stream. A fresh download (no resumable .part) uses
-// 4 parallel range segments — CDN throughput per connection is the bottleneck,
-// and segmented fetch typically cuts wall time 3-4x. Resume keeps the plain
-// single stream so existing .part bytes stay valid. All segments write into
-// one preallocated file at their own offsets, so the layout is identical to a
-// sequential download.
-function fetchSegment(url, headers, range) {
-  return new Promise((resolve, reject) => {
-    const req = https.get(url, { headers: { ...headers, range }, agent: cdnAgent }, res => {
-      if (res.statusCode !== 206) { res.resume(); reject(new Error(`segment status ${res.statusCode}`)); return; }
-      resolve(res);
-    });
-    req.setTimeout(CACHE_IDLE_MS, () => {
-      req.destroy();
-      reject(new Error('下载超时'));
-    });
-    req.on('error', reject);
-  });
-}
-
-async function downloadParallel(url, headers, filePath, totalSize, onProgress) {
-  const fd = fs.openSync(filePath, 'w');
-  const SEGMENTS = 4;
-  const segSize = Math.ceil(totalSize / SEGMENTS);
-  let received = 0;
-  try {
-    await Promise.all(Array.from({ length: SEGMENTS }, (_, i) => {
-      const start = i * segSize;
-      const end = i === SEGMENTS - 1 ? totalSize - 1 : start + segSize - 1;
-      let offset = start;
-      return fetchSegment(url, headers, `bytes=${start}-${end}`).then(res => new Promise((resolve, reject) => {
-        res.on('data', chunk => {
-          fs.writeSync(fd, chunk, 0, chunk.length, offset);
-          offset += chunk.length;
-          received += chunk.length;
-          onProgress(received);
-        });
-        res.on('aborted', () => reject(new Error('segment aborted')));
-        res.on('end', () => (offset === end + 1 ? resolve() : reject(new Error('segment short'))));
-        res.on('error', reject);
-      }));
-    }));
-  } finally {
-    fs.closeSync(fd);
-  }
-}
-// Download (resuming a .part if present) → decrypt when full.
-async function resumeDownload(trackId) {
+async function resumeDownload(trackId, signal) {
   const meta = storeMeta.get(trackId) || { trackId, size: 0, downloaded: 0, complete: false, spade: '', preview: false };
   const fresh = Boolean(meta.preview);
   const resolved = await ttnetResolve(trackId, { fresh });
   const info = resolved?.ok ? resolved : (webSession?.cookie ? await resolveOnlineTrack(trackId, { fresh }) : null);
+  signal.throwIfAborted();
   if (!info) return { error: '没有解析到在线地址' };
   const file = m4aPath(trackId);
   const hasFile = fs.existsSync(file);
@@ -2422,24 +2402,15 @@ async function resumeDownload(trackId) {
     saveStoreMeta(meta);
     return { m4a: file };
   }
-  // The account can now fetch the full track. Keep the short m4a until the
-  // full file has replaced it. A .part that already belongs to this full
-  // target is resumed; a leftover trial part is discarded.
-  const upgrading = Boolean(meta.preview) && !info.preview;
-  const replacing = upgrading && hasFile;
-  if (upgrading) {
-    const part = partPath(trackId);
-    const partSize = fs.existsSync(part) ? fs.statSync(part).size : 0;
-    const sameTarget = Boolean(meta.size && info.size && meta.size === info.size && partSize > 0 && partSize <= info.size);
-    if (!sameTarget) {
-      try { fs.unlinkSync(part); } catch (_) {}
-      meta.downloaded = 0;
-      meta.size = info.size || 0;
-    }
-    meta.complete = false;
-  }
+  const replacing = !!meta.preview && !info.preview && hasFile;
+  const target = cacheTarget(info);
+  const offset = meta.partialTarget === target ? meta.contiguous : 0;
+  meta.partialTarget = target;
+  meta.contiguous = offset || 0;
+  meta.downloaded = meta.contiguous;
+  meta.complete = false;
   meta.spade = info.spade || meta.spade;
-  meta.size = info.size || meta.size;
+  meta.size = Number(info.size) || 0;
   if (info.preview) meta.preview = true;
   if (info.name) meta.name = info.name;
   if (info.quality) meta.quality = info.quality;
@@ -2454,107 +2425,48 @@ async function resumeDownload(trackId) {
     return { plainUrl: info.url };
   }
 
-  let start = fs.existsSync(partPath(trackId)) ? fs.statSync(partPath(trackId)).size : 0;
-  // File length reaches the target as soon as the last segment writes, even
-  // when an earlier segment never arrived. Only the received-byte count says
-  // the part is complete.
-  if (meta.size && (start > meta.size || (start >= meta.size && (meta.downloaded || 0) < meta.size))) {
-    try { fs.unlinkSync(partPath(trackId)); } catch (_) {}
-    meta.downloaded = 0;
-    start = 0;
-  }
-  let failure = '';
-  const ok = meta.size && start >= meta.size && (meta.downloaded || 0) >= meta.size
-    ? true
-    : await new Promise(resolve => {
-    if (start === 0 && meta.size > 0) {
-      // fresh download: 4 parallel segments into a preallocated file
-      downloadParallel(info.url, {
-        'user-agent': 'Mozilla/5.0',
-        referer: 'https://api.qishui.com/',
-      }, partPath(trackId), meta.size, received => {
-        meta.downloaded = received;
+  const staging = file + '.next';
+  try {
+    const size = await transferFile({
+      file: partPath(trackId), size: meta.size, offset, signal,
+      request: streamRequest(info.url, cdnAgent, CACHE_IDLE_MS),
+      progress: ({ total, received, prefix, speed, attempt }) => {
+        if (signal.aborted) return;
+        Object.assign(meta, { size: total, downloaded: received, contiguous: prefix });
         saveStoreMetaThrottled(meta);
-        touchCacheJob(trackId, { phase: 'running', progress: meta.size ? meta.downloaded / meta.size : 0, error: '' });
-      }).then(() => resolve(true)).catch(error => {
-        failure = /超时/.test(error?.message || '') ? '下载超时' : '下载中断';
-        // A failed segment leaves a full-length file with a hole. A later
-        // resume would see the length and refuse to fill the hole.
-        try { fs.unlinkSync(partPath(trackId)); } catch (_) {}
-        meta.downloaded = 0;
-        resolve(false);
-      });
-      return;
-    }
-    const go = (url, depth = 0) => {
-      if (depth > 4) { failure = failure || '下载中断'; resolve(false); return; }
-      const request = https.get(url, {
-        headers: {
-          'user-agent': 'Mozilla/5.0',
-          referer: 'https://api.qishui.com/',
-          ...(start > 0 ? { range: `bytes=${start}-` } : {}),
-        },
-      }, res => {
-        if (res.statusCode === 301 || res.statusCode === 302 || res.statusCode === 303 || res.statusCode === 307) {
-          res.resume();
-          go(res.headers.location, depth + 1);
-          return;
-        }
-        if (res.statusCode !== (start > 0 ? 206 : 200)) { res.resume(); failure = '下载中断'; resolve(false); return; }
-        if (start === 0 && res.headers['content-length']) meta.size = Number(res.headers['content-length']) || meta.size;
-        meta.downloaded = start;
-        const out = fs.createWriteStream(partPath(trackId), { flags: start > 0 ? 'a' : 'w' });
-        res.on('data', chunk => {
-          meta.downloaded += chunk.length;
-          saveStoreMetaThrottled(meta);
-          touchCacheJob(trackId, { phase: 'running', progress: meta.size ? meta.downloaded / meta.size : 0, error: '' });
+        touchCacheJob(trackId, {
+          phase: 'running', progress: total ? received / total : 0,
+          error: '', speed, attempt, received, total, name: meta.name,
         });
-        res.on('aborted', () => resolve(false));
-        res.on('error', () => resolve(false));
-        out.on('finish', () => resolve(true));
-        out.on('error', () => resolve(false));
-        res.pipe(out);
-      });
-      request.setTimeout(CACHE_IDLE_MS, () => {
-        failure = '下载超时';
-        request.destroy();
-        resolve(false);
-      });
-      request.on('error', () => resolve(false));
-    };
-    go(info.url);
-  });
-  saveStoreMeta(meta);
-  if (!ok && meta.downloaded === 0) {
+      },
+    });
+    signal.throwIfAborted();
+    meta.size = meta.downloaded = meta.contiguous = size;
+    saveStoreMeta(meta);
+    const out = await decryptStoreFile(trackId, staging);
+    if (!out || fs.statSync(staging).size !== size) {
+      meta.downloaded = meta.contiguous = 0;
+      throw new Error('解密或文件长度校验失败');
+    }
+    fs.renameSync(staging, file);
+    meta.complete = true;
+    meta.preview = Boolean(info.preview);
+    delete meta.contiguous;
+    delete meta.partialTarget;
+    saveStoreMeta(meta);
+    try { fs.unlinkSync(partPath(trackId)); } catch {}
+    return { m4a: file };
+  } catch (error) {
+    if (signal.aborted) return null;
+    try { fs.unlinkSync(staging); } catch {}
+    meta.downloaded = meta.contiguous || 0;
     if (replacing && fs.existsSync(file)) {
       meta.complete = true;
       meta.preview = true;
-      saveStoreMeta(meta);
     }
-    return { error: failure || '下载中断' };
+    saveStoreMeta(meta);
+    return { error: error.message || '下载中断' };
   }
-  if (meta.size && meta.downloaded >= meta.size) {
-    const staging = replacing ? `${file}.next` : file;
-    const out = await decryptStoreFile(trackId, staging);
-    if (out) {
-      if (replacing) {
-        try { fs.renameSync(staging, file); } catch (_) {}
-      }
-      meta.complete = true;
-      meta.preview = Boolean(info.preview);
-      saveStoreMeta(meta);
-      try { fs.unlinkSync(partPath(trackId)); } catch (_) {} // m4a replaces the encrypted part
-      return { m4a: replacing ? file : out };
-    }
-    try { fs.unlinkSync(staging); } catch (_) {}
-    if (replacing && hasFile) {
-      meta.complete = true;
-      meta.preview = true;
-      saveStoreMeta(meta);
-    }
-    return { error: '解密失败' };
-  }
-  return { error: failure || '只下到一部分' };
 }
 
 // Two lanes: /api/stream (playback) gets a dedicated download lane so a batch
@@ -2582,13 +2494,15 @@ function finishCacheJob(trackId, result) {
 function startDownloadJob(job) {
   downloadActiveCount += 1;
   touchCacheJob(job.trackId, { phase: 'running', error: '' });
-  resumeDownload(job.trackId)
-    .then(result => job.resolve(finishCacheJob(job.trackId, result)))
-    .catch(error => job.resolve(finishCacheJob(job.trackId, { error: error?.message || '缓存没有完成' })))
+  const { signal } = cacheSession;
+  const lane = job.lane;
+  resumeDownload(job.trackId, signal)
+    .catch(error => ({ error: error?.message || '缓存没有完成' }))
+    .then(result => job.resolve(signal.aborted ? null : finishCacheJob(job.trackId, result)))
     .finally(() => {
-      cacheInflight.delete(String(job.trackId));
+      if (!signal.aborted) cacheInflight.delete(String(job.trackId));
       downloadActiveCount -= 1;
-      if (job.lane === 'playback') playbackDownloadActive -= 1;
+      if (lane === 'playback') playbackDownloadActive -= 1;
       pumpDownloadQueue();
     });
 }
@@ -2709,13 +2623,12 @@ const serverHandler = async (request, response) => {
       response.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' }).end(staticFiles.index);
       return;
     }
-    for (const file of ['style.css', 'manifest.webmanifest', 'qr-signer.html', 'qr-driver.html', 'desktop-lyrics.html', 'obs.html', 'obs-stage.html', 'obs-card.html']) {
+    for (const file of ['style.css', 'manifest.webmanifest', 'qr-signer.html', 'desktop-lyrics.html', 'obs.html', 'obs-stage.html', 'obs-card.html']) {
       if (url.pathname === `/${file}`) {
         const types = {
           'style.css': 'text/css',
           'manifest.webmanifest': 'application/manifest+json',
           'qr-signer.html': 'text/html',
-          'qr-driver.html': 'text/html',
           'desktop-lyrics.html': 'text/html',
           'obs.html': 'text/html',
           'obs-stage.html': 'text/html',
@@ -2816,7 +2729,19 @@ const serverHandler = async (request, response) => {
     if (route === 'GET /api/feed') {
       const ft = Math.max(1, Math.min(20, Number(url.searchParams.get('feedType')) || 1));
       const feedMode = String(url.searchParams.get('mode') || '').replace(/[^a-z0-9_]/gi, '').slice(0, 64);
-      const result = await ttnetFeed(ft, { fresh: url.searchParams.has('fresh'), feedMode });
+      let result = await ttnetFeed(ft, { fresh: url.searchParams.has('fresh'), feedMode });
+      if (!result?.ok) {
+        const raw = await upstream('/luna/pc/feed/song-tab', 'app_name=luna_pc&region=cn&geo_region=cn&os_region=cn&version_name=3.9.0&version_code=30090000', 'POST', {
+          is_first_request: true, feed_type: ft, feed_mode: feedMode, count: 30,
+          full_media: true, with_client_cache: false,
+        });
+        const payload = raw.json?.data || raw.json;
+        if (raw.status === 200 && Array.isArray(payload?.items) && !payload.code && !payload.status_code) {
+          result = { ok: true, ...normalizeRadioTracks(payload) };
+          feedCache.set(`${ft}|${feedMode}`, { result, at: Date.now() });
+        }
+      }
+      if (feedCache.size > 60) feedCache.delete(feedCache.keys().next().value);
       if (!result?.ok) { sendJson(response, 502, { error: result?.error || 'feed unavailable', items: [] }); return; }
       sendJson(response, 200, result);
       return;
@@ -2869,8 +2794,10 @@ const serverHandler = async (request, response) => {
     if (route === 'GET /api/playlists') {
       // `fresh=1` (同步收藏按钮) forces a real fetch; plain loads serve the
       // 90s cache (auto-sync keeps it fresh on its own 5-min cadence)
-      const fresh = url.searchParams.has('fresh');
-      const result = await upstream('/luna/pc/me/playlist', url.search.replace(/^\?/, ''), 'GET', null, fresh ? 0 : 90000);
+      const search = new URLSearchParams(url.searchParams);
+      const fresh = search.has('fresh');
+      search.delete('fresh');
+      const result = await upstream('/luna/pc/me/playlist', search.toString(), 'GET', null, 90000, fresh);
       sendJson(response, 200, result.json);
       return;
     }
@@ -2882,31 +2809,16 @@ const serverHandler = async (request, response) => {
     if (url.pathname.startsWith('/api/playlist/') && request.method === 'GET') {
       const id = url.pathname.split('/').pop();
       const search = new URLSearchParams({ playlist_id: id, ...Object.fromEntries(url.searchParams) });
+      const fresh = search.has('fresh');
       search.delete('fresh');
-      const result = await upstream('/luna/pc/playlist/detail', search.toString(), 'GET', null, 60000);
+      const result = await upstream('/luna/pc/playlist/detail', search.toString(), 'GET', null, 60000, fresh);
       sendJson(response, 200, result.json);
       return;
     }
     if (route === 'GET /api/cache-status') {
       const ids = (url.searchParams.get('ids') || '').split(',').filter(Boolean).slice(0, 80);
       if (!ids.length) { sendJson(response, 200, { tracks: {} }); return; }
-      // per-id hit: reuse cached per-track results and only scan the misses —
-      // paging back over already-visited rows stays subprocess-free.
-      // scanTracks batches in slices of 20 so hits stay granular on re-visit.
-      const tracks = {};
-      const misses = [];
-      for (const id of ids) {
-        const hit = scanCache.get(`--track-ids|${id}`);
-        if (hit && Date.now() - hit.at < SCAN_CACHE_TTL && hit.value?.batch?.[id]) tracks[id] = hit.value.batch[id];
-        else misses.push(id);
-      }
-      if (misses.length) {
-        const results = await Promise.all(
-          Array.from({ length: Math.ceil(misses.length / 20) }, (_, i) =>
-            scanTracks(misses.slice(i * 20, (i + 1) * 20))),
-        );
-        for (const result of results) Object.assign(tracks, result?.batch || {});
-      }
+      const tracks = await scanTracks(ids);
       const store = {};
       for (const id of ids) {
         const status = storeStatus(id);
@@ -2924,10 +2836,12 @@ const serverHandler = async (request, response) => {
         if (!setNameOk(setParam) || setParam.startsWith('.')) { sendJson(response, 400, { ok: false, error: '无效的缓存库名' }); return; }
         const file = path.join(storeDir(setParam), `${trackId}.m4a`);
         if (!fs.existsSync(file)) { sendJson(response, 404, { ok: false, error: '该库内没有这首歌曲的本地音频' }); return; }
-        serveStream(request, response, file);
+        await serveStream(request, response, file);
         return;
       }
+      const playback = request.headers['x-qsyy-prefetch'] !== '1';
       const scan = await scanTrack(trackId);
+      if (response.destroyed) return;
       const candidate = scan?.candidates?.[0];
       // client-cached previews are 30s; the online path returns 60s at top
       // quality — prefer online for those, keep the cache as fallback
@@ -2936,31 +2850,39 @@ const serverHandler = async (request, response) => {
       // local file is ready we drop the online work, when it isn't we've saved
       // a full serialized round-trip (scan → resolve → CDN download)
       const onlineRace = (clientPreview || !candidate)
-        ? ensureOnlineCached(trackId, true).catch(() => null)
+        ? ensureOnlineCached(trackId, playback).catch(() => null)
         : null;
       if (candidate && !clientPreview) {
         const file = candidate.encryption?.encrypted
           ? (decryptedChunkCache.get(candidate.chunkId) || await decryptForStreaming(trackId))
           : path.join(CACHE_DIR, `${candidate.chunkId}.bin`);
-        if (file) { serveStream(request, response, file); return; }
+        if (file) { await serveStream(request, response, file); return; }
       }
       if (candidate && clientPreview) {
         const online = await onlineRace;
-        if (online?.m4a) { serveStream(request, response, online.m4a); return; }
-        if (online?.plainUrl) { proxyOnlineStream(request, response, { url: online.plainUrl }); return; }
+        if (online?.m4a) { await serveStream(request, response, online.m4a); return; }
+        if (online?.plainUrl) {
+          if (!playback) response.writeHead(204).end();
+          else if (!response.destroyed) proxyOnlineStream(request, response, { url: online.plainUrl });
+          return;
+        }
         // online unavailable → fall back to the shorter client preview
         const file = candidate.encryption?.encrypted
           ? (decryptedChunkCache.get(candidate.chunkId) || await decryptForStreaming(trackId))
           : path.join(CACHE_DIR, `${candidate.chunkId}.bin`);
-        if (file) { serveStream(request, response, file); return; }
+        if (file) { await serveStream(request, response, file); return; }
       }
       // not cached (or decrypt failed) → online: download (resumable) + decrypt + serve.
       // onlineRace is a PROMISE — `||` binds the promise object itself
       // (JSON.stringify(promise) === '{}', then serveStream 404s on it).
       // It must always be awaited.
-      const online = await (onlineRace ?? ensureOnlineCached(trackId, true));
-      if (online?.m4a) { serveStream(request, response, online.m4a); return; }
-      if (online?.plainUrl) { proxyOnlineStream(request, response, { url: online.plainUrl }); return; }
+      const online = await (onlineRace ?? ensureOnlineCached(trackId, playback));
+      if (online?.m4a) { await serveStream(request, response, online.m4a); return; }
+      if (online?.plainUrl) {
+        if (!playback) response.writeHead(204).end();
+        else if (!response.destroyed) proxyOnlineStream(request, response, { url: online.plainUrl });
+        return;
+      }
       sendJson(response, 404, { ok: false, error: 'not cached and not resolvable online' });
       return;
     }
@@ -3015,23 +2937,6 @@ const serverHandler = async (request, response) => {
       catch (error) { sendJson(response, 500, { ok: false, error: error.message }); }
       return;
     }
-    if (route === 'GET /api/weblogin/qr-embed') {
-      try {
-        const qr = await createQrLogin();
-        const b64 = Buffer.from(qr.qrcode.split(',')[1], 'base64').toString('base64');
-        const html = [
-          '<!DOCTYPE html><html><head><meta charset="utf-8"><meta http-equiv="refresh" content="100">',
-          '<title>扫码登录汽水</title>',
-          '<style>body{background:#fff;margin:0;display:flex;flex-direction:column;align-items:center;justify-content:center;height:100vh;font-family:sans-serif}',
-          'img{width:400px;height:400px;image-rendering:pixelated}h2{color:#111;margin:12px}p{color:#555}</style></head>',
-          '<body><h2>请用汽水音乐 App 扫码</h2>',
-          '<img src="data:image/svg+xml;base64,' + b64 + '">',
-          '<p>扫码后请在手机上点「确认登录」 · 每100秒自动刷新</p></body></html>',
-        ].join('');
-        response.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' }).end(html);
-      } catch (error) { sendJson(response, 500, { ok: false, error: error.message }); }
-      return;
-    }
     if (url.pathname.startsWith('/api/weblogin/poll-spec') && request.method === 'GET') {
       const spec = qrPollSpec(url.searchParams.get('token') || '');
       if (!spec) { sendJson(response, 404, { ok: false, error: '二维码已过期,请重新生成' }); return; }
@@ -3041,36 +2946,6 @@ const serverHandler = async (request, response) => {
     if (url.pathname.startsWith('/api/weblogin/poll') && request.method === 'GET') {
       const peek = url.searchParams.get('peek') === '1';
       sendJson(response, 200, { ok: true, ...(await pollQrLogin(url.searchParams.get('token') || '', { peek })) });
-      return;
-    }
-    if (url.pathname === '/api/weblogin/passport-proxy' && (request.method === 'POST' || request.method === 'GET')) {
-      const input = request.method === 'POST' ? await readBody(request) : {};
-      const target = String(input.url || url.searchParams.get('url') || '');
-      if (!/^https:\/\/([a-z0-9-]+\.)?qishui\.com\//.test(target)) { sendJson(response, 400, { ok: false, error: 'bad target' }); return; }
-      const method = String(input.method || (request.method === 'GET' ? 'GET' : 'POST')).toUpperCase();
-      const body = typeof input.body === 'string' ? input.body : null;
-      const extraHeaders = input.headers && typeof input.headers === 'object' ? input.headers : {};
-      try {
-        const headers = { ...extraHeaders };
-        for (const k of ['cookie', 'user-agent', 'host', 'content-length', 'origin', 'referer']) delete headers[k];
-        if (method === 'POST' && body != null && !headers['content-type']) headers['content-type'] = 'application/x-www-form-urlencoded';
-        const res2 = await fetch(target, { method, headers, body: method === 'POST' ? body : undefined, redirect: 'manual' });
-        const text = await res2.text();
-        sendJson(response, 200, { ok: true, status: res2.status, body: text, responseURL: res2.url || target, setCookie: res2.headers.getSetCookie ? res2.headers.getSetCookie() : [] });
-      } catch (error) {
-        sendJson(response, 200, { ok: false, error: error.message });
-      }
-      return;
-    }
-    if (route === 'POST /api/weblogin/driver-log') {
-      const input = await readBody(request);
-      driverLog.push({ at: Date.now(), msg: String(input.msg || '').slice(0, 500) });
-      if (driverLog.length > 50) driverLog.shift();
-      sendJson(response, 200, { ok: true });
-      return;
-    }
-    if (route === 'GET /api/weblogin/driver-log') {
-      sendJson(response, 200, { ok: true, log: driverLog });
       return;
     }
     if (route === 'POST /api/weblogin/poll-result') {
@@ -3104,6 +2979,11 @@ const serverHandler = async (request, response) => {
       const jar = mergeCookiePayload({}, input);
       if (saveWebSession(jar)) sendJson(response, 200, { ok: true, status: 'success', message: '登录成功' });
       else sendJson(response, 400, { ok: false, error: '没有拿到 sessionid' });
+      return;
+    }
+    if (route === 'GET /api/store/overview') {
+      const libraries = listStoreDirs().filter(setNameOk).map(name => ({ name, dir: storeDir(name) }));
+      sendJson(response, 200, await libraryOverview(libraries));
       return;
     }
     if (route === 'GET /api/store/sets') {
@@ -3194,11 +3074,11 @@ const serverHandler = async (request, response) => {
       fs.rmSync(storeDir(name), { recursive: true, force: true });
       if (loadStoresIndex().delete(name)) saveStoresIndex();
       if (wasActive) {
-        downloadQueue.length = 0;
         const next = listStoreDirs()[0];
         if (next) switchStore(next);
         else {
           // 删到零个库:写目标回落隐藏暂存(不创建,在线播放按需建)
+          resetCacheJobs();
           STORE_DIR = path.join(STORES_ROOT, TRANSIENT_STORE);
           try { fs.writeFileSync(ACTIVE_STORE_FILE, JSON.stringify({ name: TRANSIENT_STORE })); } catch (_) {}
           storeMeta.clear();
@@ -3245,6 +3125,10 @@ const serverHandler = async (request, response) => {
       const input = await readBody(request);
       const id = String(input.id || '');
       if (!/^\d+$/.test(id)) { sendJson(response, 400, { ok: false }); return; }
+      if (input.set && input.set !== activeStoreName()) {
+        sendJson(response, 409, { ok: false, error: '写入库已切换，请刷新后重试' });
+        return;
+      }
       if (activeStoreName() === TRANSIENT_STORE) {
         sendJson(response, 400, { ok: false, error: '先在某个缓存库里点「设为写入库」,再保存歌曲' });
         return;
@@ -3411,31 +3295,56 @@ const serverHandler = async (request, response) => {
       } catch (_) { sendJson(response, 404, { ok: false }); }
       return;
     }
-    if (route === 'POST /api/store/remove-track') {
+    if (route === 'POST /api/store/remove-track' || route === 'POST /api/store/clear') {
       const input = await readBody(request);
-      const id = String(input.id || '');
-      if (!/^\d+$/.test(id)) { sendJson(response, 400, { ok: false }); return; }
-      const setName = String(input.set || '');
-      const otherSet = setName && setName !== activeStoreName() ? setName : null;
-      if (otherSet && !storeExists(otherSet)) { sendJson(response, 400, { ok: false, error: '无效的缓存库名' }); return; }
-      const dir = otherSet ? storeDir(otherSet) : STORE_DIR;
-      for (const suffix of ['m4a', 'json', 'part', 'jpg', 'effect.json']) {
-        try { fs.unlinkSync(path.join(dir, `${id}.${suffix}`)); } catch (_) {}
+      const clear = route.endsWith('/clear');
+      const single = !clear && input.ids === undefined;
+      const name = input.set ?? (single ? activeStoreName() : '');
+      const transient = single && name === TRANSIENT_STORE && name === activeStoreName();
+      if (input.requireActive && name !== activeStoreName()) {
+        sendJson(response, 409, { ok: false, error: '写入库已切换，请刷新后重试' });
+        return;
       }
-      removeFromStoreSet(otherSet || activeStoreName(), id);
-      if (!otherSet) {
-        storeMeta.delete(id);
-        cacheJobs.delete(id);
+      if (typeof name !== 'string' || (!transient && !storeExists(name))) {
+        sendJson(response, 400, { ok: false, error: '请指定有效的缓存库' });
+        return;
       }
-      sendJson(response, 200, { ok: true });
-      return;
-    }
-    if (route === 'POST /api/store/clear') {
-      downloadQueue.length = 0;
-      cacheJobs.clear();
-      fs.rmSync(STORE_DIR, { recursive: true, force: true });
-      switchStore(activeStoreName());
-      sendJson(response, 200, { ok: true });
+      const dir = storeDir(name);
+      const ids = clear ? fs.readdirSync(dir).filter(f => /^\d+\.json$/.test(f)).map(f => f.slice(0, -5))
+        : single ? [String(input.id || '')] : input.ids;
+      if (!Array.isArray(ids) || ids.some(id => typeof id !== 'string' || !/^\d+$/.test(id))) {
+        sendJson(response, 400, { ok: false, error: '歌曲 ID 无效' });
+        return;
+      }
+      const occupied = [...syncJobs.values(), ...exportJobs.values()].some(job =>
+        job.name === name && !['done', 'error'].includes(job.status));
+      if (occupied) {
+        sendJson(response, 409, { ok: false, error: '缓存库正在同步或导出，请稍后再试' });
+        return;
+      }
+      const others = input.duplicatesOnly === true
+        ? listStoreDirs().filter(setNameOk).map(storeDir).filter(other => fs.realpathSync(other) !== fs.realpathSync(dir))
+        : null;
+      const removed = [], skipped = [];
+      for (let i = 0; i < ids.length; i += 40) {
+        if (i) await new Promise(resolve => setImmediate(resolve));
+        const downloading = new Set([...downloadJobs.values()].filter(j => !j.frozen && ['queued', 'downloading', 'paused'].includes(j.status)).map(j => j.trackId));
+        const result = removeLibraryTracks(dir, ids.slice(i, i + 40), id =>
+          cacheInflight.has(id) || downloading.has(id) || (others && !hasOtherCopy(others, id)));
+        removed.push(...result.removed);
+        skipped.push(...result.skipped);
+        if (dir === STORE_DIR) {
+          for (const id of result.removed) {
+            storeMeta.delete(id);
+            cacheJobs.delete(id);
+          }
+        }
+      }
+      if (dir === STORE_DIR && removed.length) for (const wake of progressWakers) wake();
+      const set = readStoreSet(name);
+      if (set && prunePlaylists(set, removed)) writeStoreSet(name, set);
+      sendJson(response, 200, { ok: !single || !skipped.length, removed, skipped,
+        error: skipped.length ? '部分歌曲正在使用或无法移除' : '' });
       return;
     }
     if (route === 'GET /api/store/set') {
@@ -3816,7 +3725,7 @@ const serverHandler = async (request, response) => {
       return;
     }
     if (route === 'GET /api/effects' || url.pathname === '/api/effects/') {
-      sendJson(response, 200, { ok: true, effects: PRESET_EFFECTS.map(p => ({ key: p.key, name: p.name })) });
+      sendJson(response, 200, { ok: true, effects: PRESET_EFFECTS });
       return;
     }
     if (url.pathname.startsWith('/api/effects/') && request.method === 'GET') {
@@ -3958,7 +3867,7 @@ const serverHandler = async (request, response) => {
       sendCachedJson(request, response, nowPlayingJson('current'));
       return;
     }
-    if (url.pathname.startsWith('/api/lyrics/') && request.method === 'GET') {
+    if (url.pathname.startsWith('/api/lyrics/') && ['GET', 'POST'].includes(request.method)) {
       // Lyrics ride along in the signed track_v2 payload (ttnet path). v2 keeps
       // the per-word timings so the front end can render karaoke highlight; the
       // flat LRC is still produced for file tagging. Cached on disk per track,
@@ -3977,17 +3886,30 @@ const serverHandler = async (request, response) => {
       const fresh = url.searchParams.get('fresh') === '1';
       const forceNetwork = source === 'qishui' || fresh;
       const localOnly = source === 'local';
-      // Explicit community-file pick (from the search UI): fetch + persist,
-      // bypassing the auto matcher and the negative cache.
+      if (request.method === 'POST') {
+        const input = await readBody(request);
+        sendJson(response, 200, lyricPicks.select(trackId, setParam, input.file, input.author));
+        return;
+      }
       const ttmlFile = url.searchParams.get('ttmlFile') || '';
       if (ttmlFile) {
-        const applied = await applyTtmlFile(trackId, ttmlFile);
-        sendJson(response, 200, applied.ok ? { ...applied, cached: false } : applied);
+        const preview = await lyricPicks.preview(trackId, setParam, ttmlFile);
+        sendJson(response, 200, !preview.ok || url.searchParams.get('preview') === '1'
+          ? preview : lyricPicks.select(trackId, setParam, ttmlFile));
+        return;
+      }
+      const picked = source === 'auto' && lyricPicks.read(trackId, setParam);
+      if (picked) {
+        sendJson(response, 200, { ...picked, ok: true, cached: true });
         return;
       }
       const local = readLocalLyrics(trackId, setParam);
-      if (local && !forceNetwork) {
+      if (local && (localOnly || !forceNetwork)) {
         sendJson(response, 200, { ok: true, ...local, cached: false, source: 'local' });
+        return;
+      }
+      if (localOnly) {
+        sendJson(response, 200, { ok: false, error: 'no-lyric', source: 'local' });
         return;
       }
       const cached = readCachedLyrics(trackId);
@@ -4002,11 +3924,7 @@ const serverHandler = async (request, response) => {
             return;
           }
         }
-        sendJson(response, 200, { ok: true, ...cached, cached: true, source: 'qishui' });
-        return;
-      }
-      if (localOnly) {
-        sendJson(response, 200, { ok: false, error: 'no-lyric', source: 'local' });
+        sendJson(response, 200, { ok: true, ...cached, cached: true, source: cached.ttmlFile ? 'ttml-db' : 'qishui' });
         return;
       }
       const resolved = await ttnetResolve(trackId);
@@ -4031,7 +3949,7 @@ const serverHandler = async (request, response) => {
         return;
       }
       if (cached?.lrc) {
-        sendJson(response, 200, { ok: true, v: 1, lrc: cached.lrc, name: cached.name || '', cached: true, source: 'qishui' });
+        sendJson(response, 200, { ok: true, ...cached, cached: true, source: cached.ttmlFile ? 'ttml-db' : 'qishui' });
         return;
       }
       sendJson(response, 200, { ok: false, error: resolved?.ok === false && resolved?.error === 'restricted' ? 'unavailable' : 'no-lyric' });
@@ -4063,12 +3981,73 @@ const serverHandler = async (request, response) => {
     }
     if (route === 'POST /api/download') {
       const input = await readBody(request);
-      const job = startDownload(input);
-      sendJson(response, 200, { ok: true, job });
+      const started = await startDownload(input);
+      if (!started) {
+        sendJson(response, 429, { ok: false, error: '下载队列已满，请稍后重试' });
+        return;
+      }
+      sendJson(response, 200, { ok: true, ...started, paused: downloads.paused });
+      return;
+    }
+    if (route === 'POST /api/downloads/batch') {
+      const { tracks } = await readBody(request);
+      if (!Array.isArray(tracks) || !tracks.length || tracks.length > 500 || tracks.some(t => !/^\d+$/.test(String(t?.trackId)))) {
+        sendJson(response, 400, { ok: false, error: '批量下载参数无效' });
+        return;
+      }
+      if (downloads.pending + tracks.length > 20000) {
+        sendJson(response, 429, { ok: false, error: '队列已满，请稍后再提交' });
+        return;
+      }
+      const added = downloads.submitBatch(tracks.map(t => downloadJob({ ...t, batch: true })));
+      sendJson(response, 200, { ok: true, added, paused: downloads.paused, saved: saveJobs() });
+      return;
+    }
+    if (route === 'POST /api/downloads/control') {
+      const { action } = await readBody(request);
+      if (!['pause', 'resume'].includes(action)) {
+        sendJson(response, 400, { ok: false, error: '无效操作' });
+        return;
+      }
+      downloads.setPaused(action === 'pause');
+      sendJson(response, 200, { ok: true, paused: downloads.paused, saved: saveJobs() });
+      return;
+    }
+    if (route === 'POST /api/downloads/verify') {
+      const { jobId } = await readBody(request);
+      const job = downloadJobs.get(jobId);
+      if (job?.status !== 'completed' || !job.sha256) {
+        sendJson(response, 400, { ok: false, error: '此文件没有可用的校验记录' });
+        return;
+      }
+      job.verificationError = await records.verify(job);
+      job.verifiedAt = Date.now();
+      downloadsChanged();
+      sendJson(response, 200, { ok: true, error: job.verificationError });
+      return;
+    }
+    if (route === 'POST /api/downloads/clear-completed') {
+      const { ids } = await readBody(request);
+      if (!Array.isArray(ids) || ids.some(id => typeof id !== 'string')) {
+        sendJson(response, 400, { ok: false, error: '请指定下载记录' });
+        return;
+      }
+      const count = downloads.clearCompleted(ids);
+      const saved = !count || saveJobs();
+      sendJson(response, 200, { ok: true, count, saved });
       return;
     }
     if (route === 'GET /api/downloads') {
-      sendJson(response, 200, { jobs: [...downloadJobs.values()].slice(-100).reverse(), dir: DOWNLOAD_DIR });
+      const etag = `"downloads-${downloadRevision}"`;
+      response.setHeader('etag', etag);
+      response.setHeader('cache-control', 'no-store');
+      if (request.headers['if-none-match'] === etag) {
+        response.writeHead(304).end();
+        return;
+      }
+      const limit = Number(url.searchParams.get('pendingLimit'));
+      const view = limit > 0 ? downloads.view(limit, url.searchParams.get('q') || '') : { jobs: [...downloadJobs.values()].reverse() };
+      sendJson(response, 200, { ...view, dir: DOWNLOAD_DIR, paused: downloads.paused, pending: downloads.pending });
       return;
     }
     if (route === 'POST /api/open-downloads') {
@@ -4148,9 +4127,8 @@ const serverHandler = async (request, response) => {
         lastPayload = payload;
         try { response.write(payload); } catch (_) {}
       };
-      const wake = () => send();
-      progressWakers.add(wake);
-      request.on('close', () => progressWakers.delete(wake));
+      downloadWakers.add(send);
+      request.on('close', () => downloadWakers.delete(send));
       send();
       return;
     }
@@ -4200,7 +4178,6 @@ const staticFiles = (() => {
     get 'style.css'() { return load('style.css'); },
     get 'manifest.webmanifest'() { return load('manifest.webmanifest'); },
     get 'qr-signer.html'() { return load('qr-signer.html'); },
-    get 'qr-driver.html'() { return load('qr-driver.html'); },
     get 'desktop-lyrics.html'() { return load('desktop-lyrics.html'); },
     get 'obs.html'() { return load('obs.html'); },
     get 'obs-stage.html'() { return load('obs-stage.html'); },
@@ -4258,8 +4235,3 @@ server.on('listening', () => {
 });
 
 server.listen(PORT, HOST);
-
-
-
-
-

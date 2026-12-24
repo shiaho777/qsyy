@@ -54,19 +54,22 @@
         icon: audio.paused ? ICONS.play : ICONS.pause, key: 'Space', keywords: 'play pause 播放 暂停',
       }),
       makeCommand('prev', '上一首', '回到上一首', () => $('p-prev')?.click(), {
-        icon: ICONS.play, key: '⌘←', keywords: 'previous prev 上一首',
+        icon: ICONS.play, key: '⌘ / Ctrl ←', keywords: 'previous prev 上一首',
       }),
       makeCommand('next', '下一首', '跳到下一首', () => $('p-next')?.click(), {
-        icon: ICONS.play, key: '⌘→', keywords: 'next 下一首',
+        icon: ICONS.play, key: '⌘ / Ctrl →', keywords: 'next 下一首',
+      }),
+      makeCommand('queue', '播放队列', '定位当前歌曲、安排下一首或移除歌曲', () => $('p-queue-btn').click(), {
+        icon: ICONS.play, key: 'Q', keywords: 'queue 播放队列 歌曲顺序',
       }),
       makeCommand('shuffle', state.shuffle ? '关闭随机播放' : '开启随机播放', '切换随机模式', () => $('p-shuffle')?.click(), {
-        icon: ICONS.play, keywords: 'shuffle random 随机',
+        icon: ICONS.play, key: 'S', keywords: 'shuffle random 随机',
       }),
       makeCommand('repeat', '切换循环模式', '关 / 列表循环 / 单曲循环', () => $('p-repeat')?.click(), {
-        icon: ICONS.play, keywords: 'repeat loop 循环',
+        icon: ICONS.play, key: 'R', keywords: 'repeat loop 循环',
       }),
       makeCommand('lyrics', '打开歌词', '当前歌曲的逐字歌词', () => $('p-lyrics-btn')?.click(), {
-        icon: ICONS.note, keywords: 'lyrics 歌词',
+        icon: ICONS.note, key: 'L', keywords: 'lyrics 歌词',
       }),
       makeCommand('now-playing', '全屏播放页', '大封面 + 歌词', () => openNowPlaying(), {
         icon: ICONS.play, keywords: 'fullscreen now playing 全屏 播放页',
@@ -90,7 +93,10 @@
       }, {
         icon: ICONS.note, keywords: 'match ttml 匹配 歌词 社区',
       }),
-      makeCommand('download', '下载当前歌曲', '导出当前播放的歌曲', () => $('download-current')?.click(), {
+      makeCommand('settings', '设置', '下载偏好、列表密度和界面动效', () => showPreferences(), {
+        key: '⌘ / Ctrl ,', keywords: 'settings preferences 音质 格式',
+      }),
+      makeCommand('download', '下载当前歌曲', '导出当前播放的歌曲', downloadPlaying, {
         icon: ICONS.downloadRow, keywords: 'download 下载',
       }),
     ];
@@ -111,22 +117,21 @@
   const trackItems = query => {
     const list = typeof visibleTracks === 'function' ? visibleTracks() : [];
     const seen = new Set();
-    return list
-      .map(track => {
-        const text = `${track.name || ''} ${(track.artists || []).join(' ')} ${track.album || ''}`;
-        return { track, rank: score(query, text) };
-      })
-      .filter(entry => entry.rank >= 0 && !seen.has(String(entry.track.id)) && seen.add(String(entry.track.id)))
-      .sort((a, b) => b.rank - a.rank)
-      .slice(0, MAX_TRACKS)
-      .map(({ track }) => ({
+    const matches = [];
+    for (const track of trackSearch.find(list, query)) {
+      if (seen.has(track.id)) continue;
+      seen.add(track.id);
+      matches.push(track);
+      if (matches.length === MAX_TRACKS) break;
+    }
+    return matches.map(track => ({
         kind: 'track', group: '歌曲', id: `track:${track.id}`,
         title: track.name || '未命名',
         sub: [ (track.artists || []).join(' / '), track.album ].filter(Boolean).join(' · ') || '播放这首歌',
         icon: ICONS.note,
         image: typeof trackCoverUrl === 'function' ? trackCoverUrl(track, 64) : '',
         keywords: `${track.name || ''} ${(track.artists || []).join(' ')}`,
-        run: () => { if (typeof playOrPrime === 'function') playOrPrime(track); },
+        run: () => playOrPrime(track, query, 'all'),
       }));
   };
 
@@ -218,20 +223,36 @@
     input.focus();
   };
 
+  for (const button of document.querySelectorAll('[data-commands]')) button.onclick = open;
+
   const run = item => {
     if (!item) return;
     close();
     try { item.run(); } catch (error) { toast(error?.message || '操作失败', 'err'); }
   };
 
-  const move = delta => {
+  const move = (delta, scroll = true) => {
     if (!items.length) return;
     active = (active + delta + items.length) % items.length;
-    render();
+    results.querySelectorAll('.cmdk-row').forEach((el, index) => {
+      el.classList.toggle('active', index === active);
+      el.setAttribute('aria-selected', String(index === active));
+      if (scroll && index === active) el.scrollIntoView({ block: 'nearest' });
+    });
   };
 
-  input.addEventListener('input', () => { active = 0; render(); });
+  const search = async () => {
+    active = 0;
+    render();
+    const query = input.value;
+    const cur = state.current;
+    const valid = () => input.value === query && state.current === cur && !root.classList.contains('hidden');
+    if (query.trim() && cur?.hasMore && await loadAllTracks(cur, valid) && valid()) render();
+  };
+  input.addEventListener('input', e => { if (!e.isComposing) search(); });
+  input.addEventListener('compositionend', search);
   input.addEventListener('keydown', event => {
+    if (event.isComposing || event.keyCode === 229) return;
     if (event.key === 'ArrowDown') { event.preventDefault(); move(1); }
     else if (event.key === 'ArrowUp') { event.preventDefault(); move(-1); }
     else if (event.key === 'Enter') { event.preventDefault(); run(items[active]); }
@@ -246,13 +267,13 @@
   results.addEventListener('mousemove', event => {
     const row = event.target.closest('.cmdk-row');
     if (!row || Number(row.dataset.i) === active) return;
-    active = Number(row.dataset.i);
-    results.querySelectorAll('.cmdk-row').forEach((el, index) => el.classList.toggle('active', index === active));
+    move(Number(row.dataset.i) - active, false);
   });
 
   root.addEventListener('click', event => { if (event.target === root) close(); });
 
   document.addEventListener('keydown', event => {
+    if (event.defaultPrevented || event.isComposing || document.querySelector('dialog[open], .modal:not(.hidden), #onboarding:not(.hidden)')) return;
     if ((event.metaKey || event.ctrlKey) && !event.altKey && event.key.toLowerCase() === 'k') {
       event.preventDefault();
       if (root.classList.contains('hidden')) open();
