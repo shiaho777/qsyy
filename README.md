@@ -14,7 +14,7 @@
 </div>
 
 <p align="center">
-  <img src="docs/assets/screenshot-main.png" alt="qsyy 主界面:左侧歌单侧栏,中间收藏列表,底部播放条,深色主题" width="920">
+  <img src="docs/assets/screenshot-main.png" alt="qsyy 桌面版正在播放「我喜欢的音乐」歌单，左侧显示歌单和缓存库，底部是播放控制栏" width="920">
 </p>
 
 ---
