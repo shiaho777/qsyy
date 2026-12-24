@@ -9,6 +9,18 @@ on:
   pull_request:
 
 jobs:
+  windows-startup:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - run: npm ci --prefix app/bridge --no-audit --no-fund
+      - run: npm ci --prefix desktop --no-audit --no-fund
+      - run: node scripts/desktop-startup-smoke.mjs
+
   gate:
     runs-on: ubuntu-latest
     timeout-minutes: 10

@@ -28,6 +28,7 @@ import {
 import { qrSvgDataUrl } from './qr-encode.mjs';
 import { readClientCookies } from './cookies.mjs';
 import { buildLyrics } from './lyrics.mjs';
+import { createCacheStatsReader } from './cache-stats.mjs';
 import { zipBuildStream, zipParse } from './zip.mjs';
 
 const require = createRequire(import.meta.url);
@@ -174,7 +175,7 @@ async function evictPortHolder(port) {
   return false;
 }
 
-const logger = createLogger(path.join(root, '..', 'debug', 'qsyy.log'));
+const logger = createLogger(path.join(process.env.QSYY_LOG_DIR || path.join(root, '..', 'debug'), 'qsyy.log'));
 const events = new DownloadEventBus({ logger });
 
 // Child processes run plain Node scripts. When this server lives inside the
@@ -520,6 +521,13 @@ setInterval(() => {
 }, 300000).unref();
 
 
+const readCacheStats = createCacheStatsReader({
+  cacheDir: nodeChildLaunch() ? CACHE_DIR : '',
+  script: RESTORE_SCRIPT,
+  lmdbModule: LMDB_MODULE,
+  spawnChild: spawnNodeChild,
+  logger,
+});
 const scanTrack = trackId => runScan(['--track-id', String(trackId)]);
 const scanTracks = trackIds => runScan(['--track-ids', trackIds.join(',')]);
 
@@ -3238,18 +3246,7 @@ const serverHandler = async (request, response) => {
       return;
     }
     if (route === 'GET /api/stats') {
-      try {
-        const snapshot = path.join(os.tmpdir(), `qsyy-info-${Date.now()}.db`);
-        fs.copyFileSync(path.join(CACHE_DIR, 'info.db'), snapshot);
-        const lmdb = require(LMDB_MODULE);
-        const env = lmdb.open({ path: snapshot, readOnly: true, useVersions: false });
-        const totalCachedSize = Number(env.get('totalCachedSize')) || 0;
-        env.close();
-        fs.unlinkSync(snapshot);
-        sendJson(response, 200, { ok: true, totalCachedSize });
-      } catch (_) {
-        sendJson(response, 200, { ok: true, totalCachedSize: 0 });
-      }
+      sendJson(response, 200, { ok: true, totalCachedSize: await readCacheStats() });
       return;
     }
     if (route === 'GET /api/events') {

@@ -3,7 +3,7 @@
 // standalone`) and points a BrowserWindow at it. The server module resolves
 // the client install, cache and cookies exactly as it does headless, so the
 // desktop app is a pure presentation shell — no server logic is duplicated.
-import { app, BrowserWindow, shell, Menu, nativeImage, ipcMain, screen } from 'electron';
+import { app, BrowserWindow, shell, Menu, nativeImage, ipcMain, screen, crashReporter, dialog } from 'electron';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -48,6 +48,44 @@ if (!app.requestSingleInstanceLock()) {
   });
 }
 
+let logStartup = () => {};
+if (process.platform === 'win32') {
+  try {
+    const dir = path.join(app.getPath('userData'), 'logs');
+    fs.mkdirSync(dir, { recursive: true });
+    process.env.QSYY_LOG_DIR = dir;
+    const file = path.join(dir, 'startup.log');
+    logStartup = (event, detail = {}) => {
+      try {
+        const line = JSON.stringify({ at: new Date().toISOString(), pid: process.pid, event, ...detail });
+        fs.appendFileSync(file, line + '\n');
+      } catch {}
+    };
+    if (fs.existsSync(file) && fs.statSync(file).size > 512 * 1024) fs.renameSync(file, file + '.old');
+  } catch {}
+  logStartup('start', { version: app.getVersion(), electron: process.versions.electron, arch: process.arch });
+  try {
+    crashReporter.start({ uploadToServer: false });
+    logStartup('crash-reporter', { directory: app.getPath('crashDumps') });
+  } catch (error) {
+    logStartup('crash-reporter-failed', { message: error.message });
+  }
+  app.on('render-process-gone', (_event, contents, { reason, exitCode }) => {
+    logStartup('renderer-gone', { id: contents.id, reason, exitCode });
+  });
+  app.on('child-process-gone', (_event, { type, reason, exitCode }) => {
+    logStartup('child-gone', { type, reason, exitCode });
+  });
+  app.on('quit', (_event, exitCode) => logStartup('quit', { exitCode }));
+  process.on('exit', exitCode => logStartup('exit', { exitCode }));
+}
+
+function bootFailed(error) {
+  logStartup('boot-failed', { message: error?.message || String(error) });
+  dialog.showErrorBox('qsyy 启动失败', String(error?.stack || error));
+  app.exit(1);
+}
+
 // server.mjs starts an http server at import time (top-level await style
 // module). Importing it is the boot; failures must surface as a dialog
 // instead of a silent dead window.
@@ -63,10 +101,9 @@ try {
   // Windows 盘符路径会被 ESM 当成 URL 协议(protocol 'd:' / 'c:')直接拒绝。
   // file:// 在各平台都合法,打包后 server 在 asar 外的 extraResources 里。
   await import(pathToFileURL(path.join(serverDir, 'server.mjs')).href);
+  logStartup('server-imported');
 } catch (error) {
-  const { dialog } = await import('electron');
-  dialog.showErrorBox('qsyy 启动失败', String(error?.stack || error));
-  app.exit(1);
+  bootFailed(error);
 }
 
 let mainWindow = null;
@@ -95,6 +132,7 @@ function createWindow() {
     return { action: 'allow' };
   });
   mainWindow.on('closed', () => {
+    logStartup('window-closed');
     mainWindow = null;
     closeDesktopLyrics(false);
     // 扫码隐藏窗口也属于主窗口会话。若主窗口先关而 signer 还开着，它既会
@@ -303,20 +341,29 @@ async function boot() {
     } catch (_) {}
   }
   createWindow();
+  logStartup('window-created');
   for (let attempt = 0; attempt < 40; attempt += 1) {
     const verified = await serverAlive();
+    if (!mainWindow) return;
     if (verified) {
       serverUrl = verified;
       verifiedUrl = verified;
-      mainWindow.loadURL(serverUrl);
+      logStartup('server-verified', { url: serverUrl });
+      const win = mainWindow;
+      try {
+        await win.loadURL(serverUrl);
+      } catch (error) {
+        if (win.isDestroyed() || error.code === 'ERR_ABORTED') return;
+        throw error;
+      }
+      if (win.isDestroyed()) return;
+      logStartup('window-loaded');
       if (dlPrefs().enabled) openDesktopLyrics();
       return;
     }
     await new Promise(resolve => setTimeout(resolve, 250));
   }
-  const { dialog } = await import('electron');
-  dialog.showErrorBox('qsyy 启动失败', '内嵌服务未就绪:端口被占用且无法接管,或服务启动超时。');
-  app.exit(1);
+  throw new Error('内嵌服务未就绪:端口被占用且无法接管,或服务启动超时。');
 }
 
 const qrSigners = new Map();
@@ -424,7 +471,7 @@ ipcMain.handle('qsyy-qr-stop', async (_event, token) => {
   return { ok: true };
 });
 
-app.whenReady().then(boot);
+app.whenReady().then(boot).catch(bootFailed);
 app.on('before-quit', () => {
   closeAllQrSigners();
   closeDesktopLyrics(false);
