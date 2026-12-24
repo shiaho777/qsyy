@@ -386,6 +386,19 @@ async function scanWithRetry(scanArgs, attempts = 3) {
 
 async function main() {
   const args = parseArgs(process.argv.slice(2));
+  if (args['stats-child']) {
+    fs.copyFileSync(path.join(args['cache-dir'], 'info.db'), args.snapshot);
+    const lmdb = require(args['lmdb-module']);
+    const env = lmdb.open({ path: args.snapshot, readOnly: true, useVersions: false });
+    let totalCachedSize;
+    try {
+      totalCachedSize = Number(env.get('totalCachedSize') ?? 0);
+    } finally {
+      await env.close();
+    }
+    emit({ totalCachedSize });
+    return;
+  }
   if (args['scan-child']) {
     emit(scanSnapshot(args));
     return;
