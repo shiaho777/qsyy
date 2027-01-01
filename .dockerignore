@@ -14,3 +14,8 @@ desktop/node_modules
 desktop/assets
 desktop/main.mjs
 *.md
+**/*.keystore
+**/*.jks
+**/*.p12
+**/*.pfx
+**/*.apk

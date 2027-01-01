@@ -69,7 +69,7 @@ Issue(建或复用)→ 分支(自 main)→ 提交 → push → PR(base=main,body
    |----|------|--------|
    | macOS | `qsyy-X.Y.Z-arm64.dmg` + zip(arm64/x64) | `macos-15` |
    | Windows | `qsyy-setup-X.Y.Z.exe`(NSIS) | 维护者本机(见踩坑记录) |
-   | Android | `qsyy-X.Y.Z.apk`(debug 签名,开箱即装) | `ubuntu-latest` |
+   | Android | `qsyy-X.Y.Z.apk`（固定正式签名） | `ubuntu-latest` |
    | 容器 | `ghcr.io/shiaho777/qsyy:vX.Y.Z`(扫码在线播放) | `ubuntu-latest`(`docker.yml`,多架构) |
    三个 job(changelog / desktop-mac / android)汇入 `publish`,
    由它建 Release 并附产物;Notes 来自 changelog job 的输出。容器镜像由
@@ -82,8 +82,13 @@ Issue(建或复用)→ 分支(自 main)→ 提交 → push → PR(base=main,body
 6. **桌面端注意**:Electron 直接 `import` `app/standalone/server.mjs`(进程内跑服务,
    零逻辑重复),`electron-builder` 的 `extraResources` 把整个 `app/` 打进包。
    改动 `server.mjs` 的文件布局或顶层副作用时,必须验证桌面壳还能启动。
-7. **Android 注意**:APK 目前为 debug 签名(可直接安装);正式签名 keystore 属于
-   维护者,不进仓库。`versionCode` 只增不减。
+7. **Android 签名**：从 v1.7.0 重发版（版本码 22）起，发布流程调用
+   `android-release.yml` 构建未签名 Release 包，再由独立任务使用 GitHub 环境
+   `android-release` 的 `QSYY_KEYSTORE_BASE64` 和 `QSYY_KEYSTORE_PASSWORD` 签名。
+   `scripts/sign-android.sh` 核对包名、版本名、固定证书及上一版 APK，版本码必须递增。
+   仅允许原始 v1.7.0 的已知文件迁移至版本码 22。密钥缺失时从维护者保管的原始
+   PKCS12 备份恢复（别名 `qsyy`），切勿生成新密钥、替换指纹或上传调试包。
+   在 main 上手动运行 Android release APK 只生成候选包，不会改动发布页。
 
 ---
 

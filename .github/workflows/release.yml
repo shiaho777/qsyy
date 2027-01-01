@@ -110,39 +110,10 @@ jobs:
   # signtool step). The mac job proves the app config builds fine; only the
   # runner's win packaging path is broken.
   android:
-    runs-on: ubuntu-latest
     needs: changelog
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: 17
-
-      - uses: android-actions/setup-android@v3
-        # default `packages: tools platform-tools` breaks: the legacy `tools`
-        # package no longer exists in the SDK repository ("Failed to find
-        # package 'tools'"). platform-tools alone is enough — gradle pulls
-        # build-tools/platforms itself per compileSdk.
-        with:
-          packages: platform-tools ndk;26.1.10909125 cmake;3.22.1
-
-      - name: Assemble debug APK (runnable out of the box)
-        working-directory: android
-        run: ./gradlew assembleDebug --no-daemon
-
-      - name: Rename APK with version tag
-        run: |
-          TAG="${GITHUB_REF_NAME#v}"
-          cp android/app/build/outputs/apk/debug/app-debug.apk "android/qsyy-${TAG}.apk"
-
-      - name: Upload artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          name: android
-          path: android/qsyy-*.apk
+    uses: ./.github/workflows/android-release.yml
+    permissions:
+      contents: read
 
   publish:
     runs-on: ubuntu-latest
@@ -156,27 +127,26 @@ jobs:
 
       - uses: actions/download-artifact@v4
         with:
+          name: mac
           path: artifacts
-          merge-multiple: true
 
-      - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
+      - uses: actions/download-artifact@v4
         with:
-          body: ${{ needs.changelog.outputs.notes }}
+          name: android
+          path: artifacts
 
-      - name: Upload assets (layout-agnostic)
+      - name: Publish verified packages
         env:
           GH_TOKEN: ${{ github.token }}
+          NOTES: ${{ needs.changelog.outputs.notes }}
         run: |
-          # download-artifact's target directory has shifted between versions
-          # (artifacts/<name>/ on some runs, artifact/ on others) — globbing a
-          # fixed path silently missed files twice. Locate real files by name
-          # anywhere in the workspace instead.
-          set -e
-          mkdir -p assets
-          find . -path ./.git -prune -o -path ./assets -prune -o \
-            -type f \( -name '*.dmg' -o -name '*-mac.zip' -o -name '*.apk' \) \
-            -exec cp {} assets/ \;
-          ls -la assets/
-          test -n "$(ls -A assets)"
-          gh release upload "$GITHUB_REF_NAME" assets/* --clobber
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          assets=(
+            "artifacts/qsyy-$version.apk"
+            "artifacts/qsyy-$version-arm64.dmg"
+            "artifacts/qsyy-$version-arm64-mac.zip"
+            "artifacts/qsyy-$version-mac.zip"
+          )
+          for file in "${assets[@]}"; do test -s "$file"; done
+          printf '%s\n' "$NOTES" | gh release create "$GITHUB_REF_NAME" --verify-tag --title "$GITHUB_REF_NAME" --notes-file - "${assets[@]}"
