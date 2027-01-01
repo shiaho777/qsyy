@@ -19,13 +19,14 @@ import {
   findPortHolderPid, nodeChildLaunch, isMac,
 } from './platform.mjs';
 import {
-  classifyQrPoll, collectCookies, cookieHeader, followRedirects, nextQrPollView,
-  qrPollShouldWait, qrScanHint, QR_RATE_LIMIT_COOLDOWN_MS, qrPollDetail,
+  classifyQrPoll, collectCookies, cookieHeader, followRedirects, officialVerifyUrl,
+  reservePoll, finishPoll, qrScanHint, qrPollDetail,
   shouldFallbackToGet, checkQrconnectGetUrl, serializeQrPending, restoreQrPending,
   pickWebSessionCookies, QR_PENDING_TTL_MS, mergeCookiePayload, shouldCommitQrSession,
-  isSignedPassportUrl, scanLoginUrl, scanLoginComputerName,
+  scanLoginUrl, scanLoginComputerName,
 } from './qr-login.mjs';
 import { qrSvgDataUrl } from './qr-encode.mjs';
+import { createSessionResolver, hasProfile } from './session.mjs';
 import { readClientCookies } from './cookies.mjs';
 import { buildLyrics } from './lyrics.mjs';
 import { createCacheStatsReader } from './cache-stats.mjs';
@@ -277,16 +278,41 @@ const COMMON_QUERY = (() => {
   });
 })();
 
-let cookieCache = { value: '', at: 0 };
+let cookieCache;
 let webSession = null;
-function sessionCookies(callback) {
-  if (cookieCache.value && Date.now() - cookieCache.at < 120000) {
-    callback(cookieCache.value);
-    return;
-  }
-  const text = readClientCookies(resolveClientCookiesPath() || COOKIES_DB);
-  if (text) cookieCache = { value: text, at: Date.now() };
-  callback(text || webSession?.cookie || '');
+
+function clientSession() {
+  const file = resolveClientCookiesPath() || COOKIES_DB;
+  const stamp = [file, file + '-wal'].map(name => {
+    try {
+      const { mtimeMs, size } = fs.statSync(name);
+      return name + ':' + mtimeMs + ':' + size;
+    } catch { return ''; }
+  }).join('|');
+  if (cookieCache?.stamp === stamp && Date.now() < cookieCache.until) return cookieCache;
+  let cookie = '';
+  try { cookie = readClientCookies(file); } catch {}
+  cookieCache = { stamp, cookie, until: Date.now() + (cookie ? 120000 : 5000) };
+  return cookieCache;
+}
+
+const sessions = createSessionResolver({
+  client: clientSession,
+  web: () => webSession,
+  profile: checkProfile,
+  changed() {
+    apiGetCache.clear();
+    onlineCache.clear();
+    ttnetCache.clear();
+    sessionRevision++;
+  },
+});
+let sessionRevision = 0;
+
+async function checkProfile(cookie) {
+  const result = await requestApi('/luna/pc/me', '', 'GET', null, cookie);
+  logger('login-profile', { httpStatus: result.status, valid: hasProfile(result) });
+  return result;
 }
 
 // Keep-alive agents: a fresh TLS handshake used to precede every playlist
@@ -301,49 +327,51 @@ const cdnAgent = new https.Agent({ keepAlive: true, maxSockets: 32 });
 const apiGetCache = new Map(); // key → { status, json, at }
 const API_GET_CACHE_MAX = 60;
 
-function upstream(pathname, search = '', method = 'GET', body = null, ttlMs = 0) {
-  return new Promise(resolveOuter => {
-    const cacheKey = method === 'GET' && ttlMs > 0 ? `${pathname}?${search}` : null;
-    if (cacheKey) {
-      const hit = apiGetCache.get(cacheKey);
-      if (hit && Date.now() - hit.at < ttlMs) { resolveOuter(hit); return; }
-    }
-    sessionCookies(cookie => {
-      const url = new URL(pathname + (search ? `?${search}` : ''), API_BASE);
-      for (const [key, value] of COMMON_QUERY) url.searchParams.set(key, value);
-      if (search) for (const [key, value] of new URLSearchParams(search)) url.searchParams.set(key, value);
-      const request = https.request(url, {
-        method,
-        agent: apiAgent,
-        headers: {
-          'user-agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/126.0.0.0 Safari/537.36',
-          cookie,
-          accept: 'application/json, text/plain, */*',
-          ...(body ? { 'content-type': 'application/json' } : {}),
-        },
-      }, response => {
-        const chunks = [];
-        response.on('data', chunk => chunks.push(chunk));
-        response.on('end', () => {
-          const text = Buffer.concat(chunks).toString('utf8');
-          try {
-            const result = { status: response.statusCode, json: JSON.parse(text) };
-            // cache only payloads that actually carry data: an auth-expired
-            // 200 with an error/empty body must not poison the TTL cache
-            const hasData = result.json && Object.keys(result.json).length > 0
-              && result.json.code === undefined && result.json.status_code === undefined;
-            if (cacheKey && result.status === 200 && hasData) {
-              apiGetCache.set(cacheKey, { ...result, at: Date.now() });
-              if (apiGetCache.size > API_GET_CACHE_MAX) apiGetCache.delete(apiGetCache.keys().next().value);
-            }
-            resolveOuter(result);
-          } catch (_) { resolveOuter({ status: response.statusCode, json: null, text }); }
-        });
+async function upstream(pathname, search = '', method = 'GET', body = null, ttlMs = 0) {
+  const { cookie } = await sessions.resolve();
+  const revision = sessionRevision;
+  const cacheKey = method === 'GET' && ttlMs > 0 ? pathname + '?' + search : null;
+  const hit = cacheKey && apiGetCache.get(cacheKey);
+  if (hit && Date.now() - hit.at < ttlMs) return hit;
+  const result = await requestApi(pathname, search, method, body, cookie);
+  const hasData = result.json && Object.keys(result.json).length > 0
+    && result.json.code === undefined && result.json.status_code === undefined;
+  if (cacheKey && result.status === 200 && hasData && revision === sessionRevision) {
+    apiGetCache.set(cacheKey, { ...result, at: Date.now() });
+    if (apiGetCache.size > API_GET_CACHE_MAX) apiGetCache.delete(apiGetCache.keys().next().value);
+  }
+  return result;
+}
+
+function requestApi(pathname, search, method, body, cookie) {
+  return new Promise(resolve => {
+    const url = new URL(pathname + (search ? `?${search}` : ''), API_BASE);
+    for (const [key, value] of COMMON_QUERY) url.searchParams.set(key, value);
+    if (search) for (const [key, value] of new URLSearchParams(search)) url.searchParams.set(key, value);
+    const request = https.request(url, {
+      method,
+      agent: apiAgent,
+      headers: {
+        'user-agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/126.0.0.0 Safari/537.36',
+        cookie,
+        accept: 'application/json, text/plain, */*',
+        ...(body ? { 'content-type': 'application/json' } : {}),
+      },
+    }, response => {
+      const chunks = [];
+      response.on('data', chunk => chunks.push(chunk));
+      response.on('end', () => {
+        const text = Buffer.concat(chunks).toString('utf8');
+        try {
+          resolve({ status: response.statusCode, json: JSON.parse(text) });
+        } catch { resolve({ status: response.statusCode, json: null }); }
       });
-      request.on('error', error => resolveOuter({ status: 0, json: null, error: error?.message || String(error) }));
-      if (body) request.write(JSON.stringify(body));
-      request.end();
+      response.on('error', () => resolve({ status: 0, json: null }));
     });
+    request.on('error', () => resolve({ status: 0, json: null }));
+    request.setTimeout(pathname === '/luna/pc/me' ? 6000 : 15000, () => request.destroy());
+    if (body) request.write(JSON.stringify(body));
+    request.end();
   });
 }
 
@@ -913,22 +941,6 @@ function ttnetHealthy() {
   return ttnetChild && !ttnetChild.killed && ttnetChild.exitCode === null;
 }
 
-// Cheap probe for the status endpoint: a healthy helper that said hello means
-// the client-session path is available. Doesn't hit the API on every poll.
-let ttnetProbeAt = 0;
-let ttnetProbeOk = false;
-async function ttnetResolveProbe() {
-  if (Date.now() - ttnetProbeAt < 60000) return ttnetProbeOk;
-  ttnetProbeAt = Date.now();
-  if (!ttnetHealthy()) spawnTtnetHelper();
-  for (let i = 0; i < 40; i += 1) {
-    if (ttnetChild?.__ready) break;
-    await new Promise(r => setTimeout(r, 100));
-  }
-  ttnetProbeOk = Boolean(ttnetChild?.__ready);
-  return ttnetProbeOk;
-}
-
 function spawnTtnetHelper() {
   const child = spawnNodeChild([path.join(root, 'ttnet-helper.mjs')], { stdio: ['pipe', 'pipe', 'ignore'], env: CHILD_NODE_ENV });
   if (!child) return null;
@@ -1008,6 +1020,7 @@ function releaseTtnetTurn() {
 }
 
 async function ttnetResolve(trackId, opts = {}) {
+  const revision = sessionRevision;
   const hit = ttnetCache.get(trackId);
   // A stored trial must not keep reusing a 20-minute preview resolve after
   // the account can already fetch the full track.
@@ -1040,7 +1053,7 @@ async function ttnetResolve(trackId, opts = {}) {
     });
     if (process.env.QSYY_DEBUG || process.env.SODA_DEBUG) console.error('[ttnet] resolve', trackId, JSON.stringify({ ok: result?.ok, error: result?.error }));
     const settled = result || { ok: false, error: 'no-response' };
-    ttnetCache.set(trackId, { result: settled, at: Date.now() });
+    if (revision === sessionRevision) ttnetCache.set(trackId, { result: settled, at: Date.now() });
     // a successful resolve carries the lyrics payload — persist it right away
     // so opening the lyrics panel later is served from disk instantly instead
     // of serializing behind the per-track resolve busy-loop
@@ -1077,14 +1090,19 @@ if (!fs.existsSync(WEB_SESSION_FILE) && fs.existsSync(LEGACY_WEB_SESSION_FILE)) 
 }
 try { webSession = JSON.parse(fs.readFileSync(WEB_SESSION_FILE, 'utf8')); } catch (_) {}
 
-function saveWebSession(cookieMap) {
+async function saveWebSession(cookieMap, active = () => true) {
   const filtered = pickWebSessionCookies(cookieMap);
   if (!filtered) return false;
-  webSession = { cookie: Object.entries(filtered).map(([k, v]) => `${k}=${v}`).join('; '), savedAt: Date.now() };
-  try { fs.mkdirSync(DECRYPT_DIR, { recursive: true }); } catch (_) {}
-  fs.writeFileSync(WEB_SESSION_FILE, JSON.stringify(webSession, null, 2));
-  onlineCache.clear();
-  cookieCache = { value: '', at: 0 };
+  const cookie = cookieHeader(filtered);
+  const result = await checkProfile(cookie);
+  if (!active()) return false;
+  if (!result.status || result.status === 429 || result.status >= 500) return null;
+  if (!hasProfile(result)) return false;
+  const next = { cookie, savedAt: Date.now(), preferred: true };
+  fs.mkdirSync(DECRYPT_DIR, { recursive: true });
+  fs.writeFileSync(WEB_SESSION_FILE, JSON.stringify(next), { mode: 0o600 });
+  webSession = next;
+  sessions.acceptWeb(cookie, result);
   return true;
 }
 
@@ -1119,7 +1137,7 @@ const QR_STATE_FILE = path.join(DECRYPT_DIR, 'qr-pending.json');
 function persistQrState() {
   try {
     fs.mkdirSync(DECRYPT_DIR, { recursive: true });
-    fs.writeFileSync(QR_STATE_FILE, JSON.stringify(serializeQrPending(qrPending), null, 2));
+    fs.writeFileSync(QR_STATE_FILE, JSON.stringify(serializeQrPending(qrPending)), { mode: 0o600 });
   } catch (_) {}
 }
 
@@ -1155,13 +1173,14 @@ function passportHttp(method, target, { cookies, body } = {}) {
       headers['content-length'] = Buffer.byteLength(body);
     }
     const req = https.request(target, { method, headers }, res => {
+      res.on('error', () => resolve({ status: 0, cookies: {}, json: null }));
       const chunks = [];
       res.on('data', c => chunks.push(c));
       res.on('end', () => {
         const jar = collectCookies(res.headers['set-cookie']);
         let json = null;
         try { json = JSON.parse(Buffer.concat(chunks).toString()); } catch (_) {}
-        resolve({ status: res.statusCode, cookies: jar, json });
+        resolve({ status: res.statusCode, cookies: jar, json, retryAfter: res.headers['retry-after'] });
       });
     });
     req.on('error', () => resolve({ status: 0, cookies: {}, json: null }));
@@ -1184,10 +1203,11 @@ function qrPollSpec(token) {
   }).toString();
   return {
     token,
+    pollId: pending.pollId,
     postUrl: `${API_BASE}/passport/web/check_qrconnect/?${search}`,
     getUrl: checkQrconnectGetUrl(API_BASE, search, token),
     body,
-    cookies: pending.cookies,
+    cookies: Object.fromEntries(Object.entries(pending.cookies).filter(([key]) => !key.startsWith('sessionid'))),
     headers: {
       ...PASSPORT_HEADERS,
       'content-type': 'application/x-www-form-urlencoded',
@@ -1207,47 +1227,74 @@ function parsePollJson(input) {
   return null;
 }
 
-async function applyQrPollPayload(token, result) {
+const expiredQr = { status: 'expired', message: '二维码已过期，请重新生成' };
+
+function pendingQr(token) {
   const pending = qrPending.get(token);
-  if (!pending) return { status: 'expired', message: '二维码已过期,请重新生成' };
-  Object.assign(pending.cookies, result.cookies || {});
-  if (result.signed) {
-    pending.preferSigner = true;
-    pending.signedAt = Date.now();
-  }
-  const classified = classifyQrPoll(result.json);
-  if (shouldCommitQrSession(classified, pending.cookies) && saveWebSession(pending.cookies)) {
-    qrPending.delete(token);
-    persistQrState();
-    return { status: 'success', message: '登录成功' };
-  }
-  if (classified.status === 'rate_limited') {
-    pending.cooldownUntil = Date.now() + QR_RATE_LIMIT_COOLDOWN_MS;
-    const view = { ...nextQrPollView(classified, pending.lastResult), signer: true };
-    view.detail = qrPollDetail(classified, result.json, result.status);
-    pending.lastResult = view;
-    persistQrState();
-    return view;
-  }
-  if (classified.status === 'confirmed') {
-    if (classified.redirect) {
-      await followRedirects(classified.redirect, PASSPORT_HEADERS, pending.cookies);
-    }
-    if (shouldCommitQrSession(classified, pending.cookies) && saveWebSession(pending.cookies)) {
+  if (!pending || Date.now() - pending.createdAt < QR_PENDING_TTL_MS) return pending;
+  qrPending.delete(token);
+  persistQrState();
+}
+
+function currentQrView(pending) {
+  const wait = Math.max(0, pending.cooldownUntil - Date.now());
+  return { ...pending.lastResult, retryAfterMs: wait };
+}
+
+async function validateConfirmedQr(token, pending, pollId) {
+  const active = () => pendingQr(token) === pending && pending.pollId === pollId;
+  pending.applying = pollId;
+  let message = '手机已确认，暂未取得有效的登录会话';
+  try {
+    const saved = await saveWebSession(pending.confirmed, active);
+    if (!active()) return expiredQr;
+    if (saved) {
       qrPending.delete(token);
       persistQrState();
       return { status: 'success', message: '登录成功' };
     }
-    const waiting = { status: 'scanned', message: '已确认,正在领取登录态…', signer: true };
-    pending.lastResult = waiting;
-    persistQrState();
-    return { ...waiting, detail: qrPollDetail(classified, result.json, result.status) };
+    if (saved === null) message = '手机已确认，暂时无法验证账号';
+    else pending.confirmed = null;
+  } catch {
+    message = '无法保存登录状态，请检查存储权限';
   }
-  const view = nextQrPollView(classified, pending.lastResult);
-  view.detail = qrPollDetail(classified, result.json, result.status);
-  if (result.signed) view.signer = true;
+  const view = finishPoll(pending, { status: 'error', message });
+  persistQrState();
+  return view;
+}
+
+async function applyQrPollPayload(token, result, pollId) {
+  const pending = pendingQr(token);
+  if (!pending) return expiredQr;
+  if (!pending.busyUntil || pending.pollId !== pollId || pending.applying === pollId) return currentQrView(pending);
+  pending.applying = pollId;
+  const active = () => pendingQr(token) === pending && pending.pollId === pollId;
+  const jar = { ...pending.cookies, ...result.cookies };
+  let classified = classifyQrPoll(result.json, result.status);
+  const detail = qrPollDetail(classified, result.json, result.status);
+  const diagnostic = {
+    httpStatus: detail.httpStatus, errorCode: detail.errorCode, status: classified.status,
+    hasVerification: Boolean(classified.verifyUrl), hasRedirect: Boolean(classified.redirect),
+    hasSession: Boolean(pickWebSessionCookies(jar)),
+  };
+  if (pending.lastResult?.detail?.classified !== classified.status || classified.status === 'confirmed') {
+    logger('login-qr', diagnostic);
+  }
+  if (classified.status === 'confirmed') {
+    if (!shouldCommitQrSession(classified, jar) && classified.redirect) {
+      await followRedirects(classified.redirect, PASSPORT_HEADERS, jar, undefined, officialVerifyUrl);
+    }
+    if (!active()) return expiredQr;
+    if (shouldCommitQrSession(classified, jar)) {
+      pending.confirmed = jar;
+      return validateConfirmedQr(token, pending, pollId);
+    }
+    classified = { status: 'error', message: '手机已确认，暂未取得有效的登录会话' };
+  }
+  pending.cookies = jar;
+  const view = finishPoll(pending, classified, result.retryAfter);
+  view.detail = detail;
   if (view.status === 'expired') qrPending.delete(token);
-  else pending.lastResult = view;
   persistQrState();
   return view;
 }
@@ -1287,24 +1334,16 @@ async function createQrLogin() {
 }
 
 async function pollQrLogin(token, { peek = false } = {}) {
-  const pending = qrPending.get(token);
-  if (!pending) return { status: 'expired', message: '二维码已过期,请重新生成' };
-  const now = Date.now();
-  if (peek) return pending.lastResult || { status: 'waiting', message: '等待扫码' };
-  if (pending.preferSigner && pending.signedAt && now - pending.signedAt < 15000) {
-    return pending.lastResult || { status: 'waiting', message: '等待扫码' };
-  }
-  if (qrPollShouldWait(now, pending.lastCheck, pending.cooldownUntil)) {
-    return pending.lastResult || { status: 'waiting', message: '等待扫码' };
-  }
-  pending.lastCheck = now;
-  persistQrState();
+  const pending = pendingQr(token);
+  if (!pending) return expiredQr;
+  if (peek || !reservePoll(pending)) return currentQrView(pending);
+  if (pending.confirmed) return validateConfirmedQr(token, pending, pending.pollId);
   const spec = qrPollSpec(token);
   let result = await passportHttp('POST', spec.postUrl, { cookies: pending.cookies, body: spec.body });
-  if (shouldFallbackToGet(result)) {
+  if (shouldFallbackToGet(result) && pendingQr(token) === pending) {
     result = await passportHttp('GET', spec.getUrl, { cookies: pending.cookies });
   }
-  return applyQrPollPayload(token, result);
+  return applyQrPollPayload(token, result, spec.pollId);
 }
 
 // Resolve an online play URL for a track via the web track_v2 endpoint.
@@ -1312,6 +1351,7 @@ async function pollQrLogin(token, { peek = false } = {}) {
 const onlineCache = new Map(); // trackId → { info, at }
 
 async function resolveOnlineTrack(trackId, opts = {}) {
+  const revision = sessionRevision;
   const hit = onlineCache.get(trackId);
   if (!opts.fresh && hit && Date.now() - hit.at < 25 * 60 * 1000) return hit.info;
   if (!webSession?.cookie) return null;
@@ -1385,7 +1425,7 @@ async function resolveOnlineTrack(trackId, opts = {}) {
       || result.json?.data?.track_player?.audio_effects || null,
     preview: trackSeconds > 30 && streamSeconds > 0 && streamSeconds < trackSeconds * 0.6,
   };
-  onlineCache.set(trackId, { info, at: Date.now() });
+  if (revision === sessionRevision) onlineCache.set(trackId, { info, at: Date.now() });
   return info;
 }
 
@@ -2138,6 +2178,7 @@ function readBody(request) {
 const serverHandler = async (request, response) => {
   const url = new URL(request.url, `http://${HOST}:${PORT}`);
   const route = `${request.method} ${url.pathname}`;
+  if (url.pathname.startsWith('/api/weblogin/') || url.pathname === '/api/me') response.setHeader('cache-control', 'no-store');
 
   try {
     if (route === 'GET /') {
@@ -2198,8 +2239,8 @@ const serverHandler = async (request, response) => {
     }
 
     if (route === 'GET /api/me') {
-      const result = await upstream('/luna/pc/me', '', 'GET', null, 30000);
-      sendJson(response, 200, result.json);
+      const session = await sessions.resolve();
+      sendJson(response, 200, session.source ? session.result.json : {});
       return;
     }
     if (route === 'GET /api/playlists') {
@@ -2331,18 +2372,27 @@ const serverHandler = async (request, response) => {
       return;
     }
     if (route === 'GET /api/weblogin/status') {
+      const session = await sessions.resolve();
       sendJson(response, 200, {
-        loggedIn: Boolean(webSession?.cookie),
-        clientSession: await ttnetResolveProbe(),
+        loggedIn: session.source === 'web',
+        clientSession: session.source === 'client',
+        unavailable: !session.source && Boolean(session.result),
         savedAt: webSession?.savedAt || 0,
         soda: isAndroid ? probeAndroidSoda() : undefined,
       });
       return;
     }
     if (route === 'POST /api/weblogin/logout') {
+      try { fs.rmSync(WEB_SESSION_FILE, { force: true }); }
+      catch {
+        sendJson(response, 500, { ok: false, error: '无法删除网页登录信息' });
+        return;
+      }
       webSession = null;
-      try { fs.unlinkSync(WEB_SESSION_FILE); } catch (_) {}
-      onlineCache.clear();
+      qrPending.clear();
+      persistQrState();
+      cookieCache = null;
+      sessions.reset();
       sendJson(response, 200, { ok: true });
       return;
     }
@@ -2351,48 +2401,49 @@ const serverHandler = async (request, response) => {
       catch (error) { sendJson(response, 500, { ok: false, error: error.message }); }
       return;
     }
-    if (url.pathname.startsWith('/api/weblogin/poll-spec') && request.method === 'GET') {
-      const spec = qrPollSpec(url.searchParams.get('token') || '');
-      if (!spec) { sendJson(response, 404, { ok: false, error: '二维码已过期,请重新生成' }); return; }
-      sendJson(response, 200, { ok: true, ...spec });
+    if (route === 'POST /api/weblogin/cancel') {
+      const { token } = await readBody(request);
+      if (qrPending.delete(token)) persistQrState();
+      sendJson(response, 200, { ok: true });
       return;
     }
-    if (url.pathname.startsWith('/api/weblogin/poll') && request.method === 'GET') {
+    if (route === 'GET /api/weblogin/poll-spec') {
+      const token = url.searchParams.get('token') || '';
+      const pending = pendingQr(token);
+      if (!pending || !reservePoll(pending)) {
+        sendJson(response, 200, { ok: true, skip: pending ? currentQrView(pending) : expiredQr });
+        return;
+      }
+      if (pending.confirmed) {
+        const skip = await validateConfirmedQr(token, pending, pending.pollId);
+        sendJson(response, 200, { ok: true, skip });
+        return;
+      }
+      sendJson(response, 200, { ok: true, ...qrPollSpec(token) });
+      return;
+    }
+    if (route === 'GET /api/weblogin/poll') {
       const peek = url.searchParams.get('peek') === '1';
       sendJson(response, 200, { ok: true, ...(await pollQrLogin(url.searchParams.get('token') || '', { peek })) });
       return;
     }
     if (route === 'POST /api/weblogin/poll-result') {
       const input = await readBody(request);
-      const token = String(input.token || url.searchParams.get('token') || '');
-      const pending = qrPending.get(token);
-      if (!pending) { sendJson(response, 200, { ok: true, status: 'expired', message: '二维码已过期,请重新生成' }); return; }
-      if (input.error && !input.json && !input.text && !input.body) {
-        const view = {
-          status: pending.lastResult?.status || 'waiting',
-          message: String(input.error),
-          signer: true,
-        };
-        pending.lastResult = view;
-        persistQrState();
-        sendJson(response, 200, { ok: true, ...view });
-        return;
-      }
-      pending.cookies = mergeCookiePayload(pending.cookies, input);
+      const token = String(input.token || '');
       const result = {
         status: Number(input.httpStatus || input.status) || 0,
-        cookies: pending.cookies,
+        cookies: mergeCookiePayload({}, input),
         json: parsePollJson(input),
-        signed: Boolean(input.signed) || isSignedPassportUrl(input.responseURL),
+        retryAfter: input.retryAfter,
       };
-      sendJson(response, 200, { ok: true, ...(await applyQrPollPayload(token, result)) });
+      sendJson(response, 200, { ok: true, ...(await applyQrPollPayload(token, result, input.pollId)) });
       return;
     }
     if (route === 'POST /api/weblogin/adopt') {
       const input = await readBody(request);
       const jar = mergeCookiePayload({}, input);
-      if (saveWebSession(jar)) sendJson(response, 200, { ok: true, status: 'success', message: '登录成功' });
-      else sendJson(response, 400, { ok: false, error: '没有拿到 sessionid' });
+      if (await saveWebSession(jar)) sendJson(response, 200, { ok: true, status: 'success', message: '登录成功' });
+      else sendJson(response, 400, { ok: false, error: '未能验证登录状态' });
       return;
     }
     if (route === 'GET /api/store/sets') {

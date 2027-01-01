@@ -11,23 +11,30 @@ function bindUserActions() {
   if ($('soda-folder')) $('soda-folder').onclick = e => { e.preventDefault(); pickSodaFolder(); };
   if ($('web-logout')) $('web-logout').onclick = async e => {
     e.preventDefault();
-    try { await fetch('/api/weblogin/logout', { method: 'POST' }); } catch (_) {}
+    try { await api('/api/weblogin/logout', { method: 'POST' }); }
+    catch { toast('退出失败，请稍后重试', 'err'); return; }
     state.onlineAvailable = false;
     toast('已退出网页登录');
     await loadMe();
+    await loadPlaylists(false, true, false).catch(() => {});
   };
 }
 
+let meRequest = 0;
 async function loadMe() {
+  const request = ++meRequest;
   let info = null;
   try {
     const me = await api('/api/me');
+    if (request !== meRequest) return;
     state.me = me;
     info = me?.my_info || null;
   } catch (_) {
+    if (request !== meRequest) return;
     state.me = null;
   }
   await refreshWebLogin();
+  if (request !== meRequest) return;
   const box = $('user');
   if (!box) return;
   if (info) {
@@ -36,14 +43,15 @@ async function loadMe() {
       <div class="user-copy"><div class="name">${esc(info.nickname || '')}</div>
       <div class="hint">${state.playlists.length ? state.playlists.length + ' 个歌单' : '已登录'}</div></div>`;
     armImgs(box);
+    if (state.webLogin) box.insertAdjacentHTML('beforeend', '<button id="web-logout" class="user-btn" type="button">退出</button>');
   } else if (state.onlineAvailable) {
     box.innerHTML = `
       <div class="user-copy"><div class="name">已登录</div>
-      <div class="hint">网页会话 · 可在线播放</div></div>
-      <button id="web-logout" class="user-btn" type="button">退出</button>`;
+      <div class="hint">正在加载个人资料</div></div>
+      ${state.webLogin ? '<button id="web-logout" class="user-btn" type="button">退出</button>' : ''}`;
   } else {
     box.innerHTML = `
-      <div class="user-copy"><div class="name">未登录汽水</div>
+      <div class="user-copy"><div class="name">${state.loginUnavailable ? '暂时无法验证登录' : '未登录汽水'}</div>
       <div class="hint">${androidLoginHint()}</div></div>
       <button id="web-login" class="user-btn" type="button">扫码登录</button>
       ${window.QsyyAndroid?.pickSodaFolder ? '<button id="soda-folder" class="user-btn" type="button">授权目录</button>' : ''}`;
@@ -51,9 +59,18 @@ async function loadMe() {
   bindUserActions();
 }
 
+window.addEventListener('focus', async () => {
+  if (state.onlineAvailable || $('qr-modal')?.classList.contains('open')) return;
+  await loadMe();
+  if (state.onlineAvailable) await loadPlaylists(false, true, !state.storeView && !state.current).catch(() => {});
+});
+
+let playlistRequest = 0;
 async function loadPlaylists(openSaved = true, fresh = false, autoOpen = true) {
+  const request = ++playlistRequest;
   if (!$('playlists')) return;
   const data = await api(`/api/playlists?count=500${fresh ? '&fresh=1' : ''}`);
+  if (request !== playlistRequest) return;
   state.playlists = (data?.playlists || []).map(p => ({
     id: String(p.id), title: p.title || '未命名',
     count: p.count_tracks ?? p.stats?.track_count ?? 0,

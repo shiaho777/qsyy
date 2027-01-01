@@ -26,7 +26,7 @@ window.__qishuiRequest = function (request) {
         status: xhr.status,
         body: xhr.responseText,
         responseURL: xhr.responseURL,
-        headers: xhr.getAllResponseHeaders(),
+        retryAfter: xhr.getResponseHeader('Retry-After'),
       });
     };
     xhr.onerror = function () { reject(new Error('XMLHttpRequest network error')); };
@@ -72,7 +72,7 @@ window.qsyyPassportPoll = async function (opts) {
     timeout: 20000,
   });
   var json = parseJson(result.body);
-  if (!json && opts.getUrl) {
+  if (!json && result.status !== 429 && result.status < 500 && opts.getUrl) {
     result = await window.__qishuiRequest({
       method: 'GET',
       url: opts.getUrl,
@@ -83,13 +83,13 @@ window.qsyyPassportPoll = async function (opts) {
     json = parseJson(result.body);
   }
   var aBogus = aBogusOf(result.responseURL || opts.postUrl || '');
-  if (aBogus.length !== 44) {
+  if (result.status !== 429 && aBogus.length !== 44) {
     throw new Error('汽水安全签名生成失败：a_bogus 缺失（' + aBogus.length + ' 字符）');
   }
   var data = json && json.data && typeof json.data === 'object' ? json.data : json || {};
   var redirect = data.redirect_url || data.redirectUrl || '';
   var status = String(data.status == null ? '' : data.status).toLowerCase();
-  if (redirect && (status === '3' || status === 'confirmed' || status === 'success')) {
+  if (redirect && result.status < 400 && !Number(data.error_code || json.error_code) && /^https:\/\/([a-z0-9-]+\.)*qishui\.com\//i.test(redirect) && (status === '3' || status === 'confirmed' || status === 'success')) {
     try {
       await window.__qishuiRequest({
         method: 'GET',
@@ -108,7 +108,7 @@ window.qsyyPassportPoll = async function (opts) {
     aBogus: aBogus,
     signed: true,
     documentCookie: document.cookie || '',
-    headers: result.headers || '',
+    retryAfter: result.retryAfter,
   };
 };
 </script>

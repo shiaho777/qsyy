@@ -29,17 +29,46 @@ export const WEB_SESSION_COOKIE_NAMES = [
   'ssid_ucp_v1', 'sid_ucp_v1', 'passport_csrf_token', 'ttwid', 'odin_tt', 'n_mh',
   'passport_assist_user', 'session_tlb_tag', 'uid',
 ];
-export const QR_RATE_LIMIT_WAIT_MESSAGE = '查询被限流。若已扫码，请在汽水里点确认，并稍等几秒';
-export const QR_RATE_LIMIT_SCANNED_MESSAGE = '已扫码,请在汽水音乐上确认（查询被限流，稍候再问）';
 export const A_BOGUS_LENGTH = 44;
-const QR_VIEW_RANK = {
-  waiting: 0,
-  rate_limited: 0,
-  scanned: 1,
-  need_verify: 1,
-  confirmed: 2,
-  success: 3,
-};
+
+export function officialVerifyUrl(value) {
+  try {
+    const url = new URL(value);
+    if (url.protocol === 'https:' && !url.username && !url.password && !url.port &&
+        (url.hostname === 'qishui.com' || url.hostname.endsWith('.qishui.com'))) return url.href;
+  } catch {}
+  return '';
+}
+
+export function retryDelay(value, now = Date.now()) {
+  if (!value) return 0;
+  const ms = /^\d+$/.test(value) ? Number(value) * 1000 : Date.parse(value) - now;
+  return Number.isFinite(ms) ? Math.min(QR_PENDING_TTL_MS, Math.max(0, ms)) : 0;
+}
+
+export function reservePoll(pending, now = Date.now()) {
+  if (pending.busyUntil > now || qrPollShouldWait(now, pending.lastCheck, pending.cooldownUntil)) return false;
+  pending.lastCheck = now;
+  pending.busyUntil = now + 90000;
+  pending.pollId = (pending.pollId || 0) + 1;
+  return true;
+}
+
+export function finishPoll(pending, classified, retryAfter, now = Date.now()) {
+  const view = nextQrPollView(classified, pending.lastResult);
+  const slow = ['rate_limited', 'need_verify', 'error'].includes(classified.status);
+  pending.retries = slow ? Math.min((pending.retries || 0) + 1, 4) : 0;
+  const backoff = slow ? QR_RATE_LIMIT_COOLDOWN_MS * 2 ** (pending.retries - 1) : 0;
+  const wait = Math.max(backoff, retryDelay(retryAfter, now));
+  pending.busyUntil = 0;
+  pending.cooldownUntil = now + wait;
+  if (wait) {
+    view.retryAfterMs = wait;
+    view.message += '，' + Math.ceil(wait / 1000) + ' 秒后自动重试';
+  }
+  pending.lastResult = view;
+  return view;
+}
 
 export function qrScanHint(_data) {
   return QR_SCAN_HINT;
@@ -64,52 +93,47 @@ export function scanLoginComputerName(hostname) {
   return String(hostname || '').replace(/\.local$/i, '').trim() || 'qsyy';
 }
 
-export function classifyQrPoll(payload) {
+export function classifyQrPoll(payload, httpStatus = 200) {
+  if (httpStatus === 429) return { status: 'rate_limited', message: '登录查询被限流' };
+  if (!payload || httpStatus === 0 || httpStatus >= 500) return { status: 'error', message: '暂时无法连接汽水登录服务' };
   const data = payload?.data && typeof payload.data === 'object' ? payload.data : (payload || {});
-  const errorCode = Number(data.error_code);
+  const errorCode = Number(data.error_code ?? payload?.error_code);
   const status = String(data.status ?? '').toLowerCase();
   const redirect = data.redirect_url || data.redirectUrl || '';
-  if (status === '3' || status === 'confirmed' || status === 'success') {
+  if (httpStatus < 400 && (!errorCode || errorCode === 7) && (status === '3' || status === 'confirmed' || status === 'success')) {
     return { status: 'confirmed', message: '已确认,正在登录', redirect };
   }
-  if (status === '1' || status === 'scanned') {
+  if (errorCode !== 2046 && (status === '1' || status === 'scanned')) {
     return { status: 'scanned', message: '已扫码,请在汽水音乐上确认' };
   }
   if (status === '2' || status === '5' || status === 'expired') {
     return { status: 'expired', message: '二维码已过期,请重新生成' };
   }
   if (errorCode === 2046) {
-    return { status: 'need_verify', message: '汽水里还要再确认一次验证' };
+    const verifyUrl = officialVerifyUrl(data.verify_url || data.verifyUrl);
+    return {
+      status: 'need_verify',
+      message: verifyUrl ? '请打开汽水音乐验证页完成验证' : '汽水暂未返回登录结果（2046）。手机已确认的话，无需重复扫码',
+      ...(verifyUrl ? { verifyUrl } : {}),
+    };
   }
   if (errorCode === 7) {
     return { status: 'rate_limited', message: '访问较频繁,稍后再试' };
   }
+  if (errorCode || httpStatus >= 400) return { status: 'error', message: '汽水登录请求未成功（' + (errorCode || httpStatus) + '）' };
   if (status === 'new' || status === '') {
     return { status: 'waiting', message: '等待扫码' };
   }
-  const fallback = payload?.message && payload.message !== 'success' ? payload.message : '等待扫码';
-  return { status: 'waiting', message: fallback };
+  return { status: 'waiting', message: '等待登录确认' };
 }
 
 export function nextQrPollView(classified, previous) {
-  if (classified?.status === 'rate_limited') {
-    if (previous?.status === 'scanned' || previous?.status === 'confirmed' || previous?.status === 'need_verify') {
-      return { status: previous.status, message: QR_RATE_LIMIT_SCANNED_MESSAGE, limited: true };
-    }
-    return { status: 'waiting', message: QR_RATE_LIMIT_WAIT_MESSAGE, limited: true };
+  const scanned = previous?.status === 'scanned';
+  if (classified.status === 'rate_limited') {
+    return { status: scanned ? 'scanned' : 'waiting', message: '登录查询被限流', limited: true };
   }
-  if (classified?.status === 'expired') {
-    return { status: 'expired', message: classified.message };
-  }
-  const next = {
-    status: classified.status,
-    message: classified.message,
-    ...(classified.redirect ? { redirect: classified.redirect } : {}),
-  };
-  const nextRank = QR_VIEW_RANK[next.status] ?? 0;
-  const prevRank = QR_VIEW_RANK[previous?.status] ?? 0;
-  if (previous && nextRank < prevRank) return { ...previous };
-  return next;
+  if (classified.status === 'waiting' && scanned) return { status: 'scanned', message: '正在等待汽水返回登录结果' };
+  return { status: classified.status, message: classified.message, ...(classified.verifyUrl ? { verifyUrl: classified.verifyUrl } : {}) };
 }
 
 export function aBogusFromUrl(url) {
@@ -159,7 +183,7 @@ export function shouldCommitQrSession(classified, cookieMap) {
 
 export function qrPollDetail(classified, raw, httpStatus = 0) {
   const data = raw?.data && typeof raw.data === 'object' ? raw.data : (raw || {});
-  const errorCode = Number(data.error_code);
+  const errorCode = Number(data.error_code ?? raw?.error_code);
   return {
     errorCode: Number.isFinite(errorCode) ? errorCode : null,
     passportStatus: data.status == null ? '' : String(data.status),
@@ -169,6 +193,7 @@ export function qrPollDetail(classified, raw, httpStatus = 0) {
 }
 
 export function shouldFallbackToGet(postResult) {
+  if (postResult?.status === 429 || postResult?.status >= 500 || postResult?.retryAfter) return false;
   if (!postResult) return true;
   if (postResult.status === 0) return true;
   if (!postResult.json) return true;
@@ -199,6 +224,10 @@ export function serializeQrPending(entries, now = Date.now(), ttl = QR_PENDING_T
       install_id: value.install_id,
       did: value.did || value.device_id,
       iid: value.iid || value.install_id,
+      lastCheck: value.lastCheck || 0,
+      cooldownUntil: value.cooldownUntil || 0,
+      retries: value.retries || 0,
+      pollId: value.pollId || 0,
       lastResult: value.lastResult || { status: 'waiting', message: '等待扫码' },
       createdAt,
     };
@@ -218,8 +247,10 @@ export function restoreQrPending(obj, now = Date.now(), ttl = QR_PENDING_TTL_MS)
       install_id: value.install_id,
       did: value.did || value.device_id,
       iid: value.iid || value.install_id,
-      lastCheck: 0,
-      cooldownUntil: 0,
+      lastCheck: value.lastCheck || 0,
+      cooldownUntil: value.cooldownUntil || 0,
+      retries: value.retries || 0,
+      pollId: value.pollId || 0,
       lastResult: value.lastResult || { status: 'waiting', message: '等待扫码' },
       createdAt: createdAt || now,
     });
@@ -254,11 +285,11 @@ export function qrPollShouldWait(now, lastCheck = 0, cooldownUntil = 0, minInter
   return false;
 }
 
-export function followRedirects(url, headers, cookieMap, transport) {
+export function followRedirects(url, headers, cookieMap, transport, allowed = () => true) {
   const jar = cookieMap || {};
   return new Promise(resolve => {
     const visit = (target, hops) => {
-      if (!target || hops > 8) { resolve(jar); return; }
+      if (!target || hops > 8 || !allowed(target)) { resolve(jar); return; }
       let parsed;
       try { parsed = new URL(target); } catch (_) { resolve(jar); return; }
       const client = transport || (parsed.protocol === 'http:' ? http : https);
@@ -269,7 +300,7 @@ export function followRedirects(url, headers, cookieMap, transport) {
         const loc = res.headers.location;
         res.resume();
         if (res.statusCode >= 300 && res.statusCode < 400 && loc) {
-          visit(new URL(loc, target).href, hops + 1);
+          try { visit(new URL(loc, target).href, hops + 1); } catch { resolve(jar); }
         } else resolve(jar);
       });
       req.on('error', () => resolve(jar));
