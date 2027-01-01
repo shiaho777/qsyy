@@ -87,7 +87,6 @@ setInterval(loadStats, 10 * 60 * 1000);
   // picking a playlist closes the drawer (openPlaylist is delegated further up)
   if ($('playlists')) $('playlists').addEventListener('click', () => setDrawer(false));
   if ($('stores')) $('stores').addEventListener('click', () => setDrawer(false));
-  refreshWebLogin().catch(() => {});
   startProgressStream();
   fetch('/api/effects').then(r => r.json()).then(r => {
     if (Array.isArray(r?.effects) && r.effects.length) {

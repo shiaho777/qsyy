@@ -24,7 +24,7 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
-import { PLATFORM, CLIENT_DATA, CLIENT_PACKAGES, NATIVE_LIBS } from './platform.mjs';
+import { PLATFORM, resolveClientCookiesPath, CLIENT_PACKAGES, NATIVE_LIBS } from './platform.mjs';
 import { readClientCookies } from './cookies.mjs';
 
 const helperDir = path.dirname(fileURLToPath(import.meta.url));
@@ -74,7 +74,7 @@ if (metasecOk && engineOk && ttnetModule) {
 }
 
 function readCookies() {
-  return readClientCookies(CLIENT_DATA.cookies);
+  return readClientCookies(resolveClientCookiesPath());
 }
 
 function deviceParams() {

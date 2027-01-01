@@ -168,7 +168,26 @@ export const CLIENT_PACKAGES = path.join(CLIENT_DATA.data, 'Packages');
 export function resolveClientCookiesPath() {
   if (process.env.QSYY_COOKIES_DB) return process.env.QSYY_COOKIES_DB;
   if (PLATFORM === 'android') return androidClientData().cookies || '';
-  return CLIENT_DATA.cookies;
+  if (PLATFORM !== 'win32' && PLATFORM !== 'darwin') return CLIENT_DATA.cookies;
+  const dirs = [CLIENT_DATA.data];
+  if (PLATFORM === 'win32') dirs.push(path.join(path.dirname(CLIENT_DATA.data), 'qishui'));
+  return findClientDatabase(dirs);
+}
+
+export function findClientDatabase(dirs, stat = fs.statSync) {
+  const files = [...new Set(dirs)].flatMap(dir => ['Cookies', 'Network/Cookies'].map(name => path.join(dir, name)));
+  let latest = -1;
+  let selected = files[0];
+  for (const file of files) {
+    try {
+      const info = stat(file);
+      if (!info.isFile() || !info.size) continue;
+      let mtime = info.mtimeMs;
+      try { mtime = Math.max(mtime, stat(file + '-wal').mtimeMs); } catch {}
+      if (mtime > latest) { selected = file; latest = mtime; }
+    } catch {}
+  }
+  return selected;
 }
 
 export const QSYY_CACHE_DIR = process.env.QSYY_CACHE_DIR

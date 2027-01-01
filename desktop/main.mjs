@@ -397,7 +397,7 @@ function closeAllQrSigners() {
   for (const token of [...qrSigners.keys()]) closeQrSigner(token);
 }
 
-async function ensureQrSigner(token) {
+async function ensureQrSigner(token, cookies) {
   const existing = qrSigners.get(token);
   if (existing) {
     if (!existing.isDestroyed()) return existing;
@@ -412,7 +412,7 @@ async function ensureQrSigner(token) {
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,
-      partition: `persist:qsyy-qr-${token}`,
+      partition: `qsyy-qr-${token}`,
     },
   });
   // 先登记再加载: loadURL/executeJavaScript 失败时, closeAllQrSigners()
@@ -421,6 +421,9 @@ async function ensureQrSigner(token) {
   win.on('closed', () => { if (qrSigners.get(token) === win) qrSigners.delete(token); });
   try {
     const base = verifiedUrl || serverUrl;
+    for (const [name, value] of Object.entries(cookies || {})) {
+      if (value) await win.webContents.session.cookies.set({ url: 'https://api.qishui.com', name, value, path: '/', secure: true });
+    }
     await win.loadURL(`${base}/qr-signer.html`);
     await win.webContents.executeJavaScript('window.qsyyWhenReady()');
     return win;
@@ -434,33 +437,37 @@ ipcMain.handle('qsyy-qr-poll', async (_event, token) => {
   const key = String(token || '');
   if (!key) return { status: 'expired', message: '二维码已过期,请重新生成' };
   const base = verifiedUrl || serverUrl;
+  let spec;
   try {
-    const spec = await jsonRequest('GET', `${base}/api/weblogin/poll-spec?token=${encodeURIComponent(key)}`);
-    if (!spec?.ok) return { status: 'expired', message: '二维码已过期,请重新生成' };
-    const win = await ensureQrSigner(key);
-    const headers = { ...(spec.headers || {}) };
-    delete headers.cookie;
-    delete headers.Cookie;
+    spec = await jsonRequest('GET', `${base}/api/weblogin/poll-spec?token=${encodeURIComponent(key)}`);
+    if (!spec?.ok) return { status: 'error', message: '无法读取登录状态' };
+    if (spec.skip) {
+      if (spec.skip.status === 'expired' || spec.skip.status === 'success') closeQrSigner(key);
+      return spec.skip;
+    }
+    const win = await ensureQrSigner(key, spec.cookies);
+    const { postUrl, getUrl, body, headers } = spec;
     const poll = await win.webContents.executeJavaScript(
-      `window.qsyyPassportPoll(${JSON.stringify({
-        postUrl: spec.postUrl,
-        getUrl: spec.getUrl,
-        body: spec.body,
-        headers,
-      })})`,
+      `window.qsyyPassportPoll(${JSON.stringify({ postUrl, getUrl, body, headers })})`,
     );
-    const cookies = await win.webContents.session.cookies.get({});
+    const cookies = await win.webContents.session.cookies.get({ url: 'https://api.qishui.com' });
     const view = await jsonRequest('POST', `${base}/api/weblogin/poll-result`, {
-      token: key,
       ...poll,
-      signed: true,
+      token: key,
+      pollId: spec.pollId,
       httpStatus: poll?.status || 0,
       browserCookies: cookies.map(item => ({ name: item.name, value: item.value })),
     });
     if (view?.status === 'success' || view?.status === 'expired') closeQrSigner(key);
     return view;
-  } catch (error) {
-    return { status: 'error', message: String(error?.message || error) };
+  } catch {
+    closeQrSigner(key);
+    if (spec?.pollId) {
+      return jsonRequest('POST', `${base}/api/weblogin/poll-result`, {
+        token: key, pollId: spec.pollId, httpStatus: 0,
+      });
+    }
+    return { status: 'error', message: '登录服务暂时不可用，请稍后重试' };
   }
 });
 

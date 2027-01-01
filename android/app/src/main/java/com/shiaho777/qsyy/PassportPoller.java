@@ -44,11 +44,11 @@ final class PassportPoller {
     private final String local;
     private final Handler main = new Handler(Looper.getMainLooper());
     private WebView webView;
-    private boolean busy;
+    private volatile boolean busy;
     private boolean pageReady;
     private long lastStart;
-    private String token = "";
-    private Listener listener;
+    private volatile String token = "";
+    private volatile Listener listener;
     private JSONObject spec;
     private byte[] signerHtml;
     private byte[] glueJs;
@@ -63,8 +63,8 @@ final class PassportPoller {
     boolean offer(String nextToken, Listener nextListener) {
         if (nextToken == null || nextToken.isEmpty()) return false;
         long now = System.currentTimeMillis();
-        if (busy && now - lastStart < 8000) return false;
-        if (!busy && now - lastStart < 2800) return false;
+        if (busy && now - lastStart >= 90000) destroyView();
+        else if (busy || now - lastStart < 2500) return false;
         busy = true;
         lastStart = now;
         token = nextToken;
@@ -76,6 +76,7 @@ final class PassportPoller {
     void stop() {
         busy = false;
         token = "";
+        listener = null;
         pageReady = false;
         main.post(this::destroyView);
     }
@@ -89,16 +90,23 @@ final class PassportPoller {
             }
             JSONObject spec = getJson(local + "/api/weblogin/poll-spec?token=" + Uri.encode(pollToken));
             if (spec == null || !spec.optBoolean("ok", false)) {
-                finish(json("expired", "二维码已过期,请重新生成"));
+                finish(json("error", "暂时无法查询登录状态"));
+                return;
+            }
+            if (!pollToken.equals(token)) return;
+            JSONObject skip = spec.optJSONObject("skip");
+            if (skip != null) {
+                finish(skip);
                 return;
             }
             this.spec = spec;
             main.post(() -> {
-                if (webView != null && pageReady && pollToken.equals(token)) startPoll();
+                if (!pollToken.equals(token)) return;
+                if (webView != null && pageReady) startPoll();
                 else startWebView();
             });
         } catch (Exception error) {
-            finish(json("error", String.valueOf(error.getMessage())));
+            finish(json("error", "暂时无法查询登录状态"));
         }
     }
 
@@ -243,7 +251,9 @@ final class PassportPoller {
     private void postResult(String raw) {
         try {
             JSONObject payload = new JSONObject(raw == null || raw.isEmpty() ? "{}" : raw);
+            if (token.isEmpty() || spec == null) return;
             payload.put("token", token);
+            payload.put("pollId", spec.optLong("pollId"));
             payload.put("httpStatus", payload.optInt("status", 0));
             payload.put("signed", true);
             String harvested = harvestedCookies();
@@ -251,7 +261,7 @@ final class PassportPoller {
             JSONObject adopted = postJson(local + "/api/weblogin/poll-result", payload);
             finish(adopted != null ? adopted : json("error", "回写轮询结果失败"));
         } catch (Exception error) {
-            finish(json("error", String.valueOf(error.getMessage())));
+            finish(json("error", "暂时无法查询登录状态"));
         }
     }
 

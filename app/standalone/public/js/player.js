@@ -23,8 +23,10 @@ async function refreshWebLogin() {
   try {
     const r = await (await fetch('/api/weblogin/status')).json();
     state.onlineAvailable = Boolean(r.clientSession) || Boolean(r.loggedIn);
+    state.loginUnavailable = r.unavailable;
+    state.webLogin = r.loggedIn;
     if (r.soda) state.sodaProbe = r.soda;
-  } catch (_) { state.onlineAvailable = false; }
+  } catch (_) { state.onlineAvailable = state.webLogin = false; state.loginUnavailable = true; }
   updateFootHint();
 }
 
@@ -38,10 +40,21 @@ function qrImageSrc(qrcode, url) {
 
 let qrPoll = null;
 let qrToken = '';
+let qrGeneration = 0;
+function cancelQr(token) {
+  if (!token) return;
+  fetch('/api/weblogin/cancel', {
+    method: 'POST', body: JSON.stringify({ token }), keepalive: true,
+  }).catch(() => {});
+}
 function stopQrPoll() {
-  if (qrPoll) { clearInterval(qrPoll); qrPoll = null; }
-  try { window.QsyyAndroid?.stopPassportPoll?.(); } catch (_) {}
-  try { window.QsyyDesktop?.stopPassportPoll?.(); } catch (_) {}
+  qrGeneration++;
+  clearTimeout(qrPoll);
+  const token = qrToken;
+  qrToken = '';
+  cancelQr(token);
+  try { window.QsyyAndroid?.stopPassportPoll?.(); } catch {}
+  try { if (token) window.QsyyDesktop?.stopPassportPoll?.(token); } catch {}
 }
 function hasSignedPoller() {
   return Boolean(window.QsyyAndroid?.pollPassport || window.QsyyDesktop?.pollPassport);
@@ -51,60 +64,64 @@ function closeQrModal() {
   const m = $('qr-modal');
   if (!m) return;
   m.classList.remove('open');
-  setTimeout(() => m.classList.add('hidden'), 220);
+  setTimeout(() => { if (!m.classList.contains('open')) m.classList.add('hidden'); }, 220);
 }
 function pickSodaFolder() {
   try { window.QsyyAndroid?.pickSodaFolder?.(); }
   catch (err) { toast('无法打开目录选择:' + (err.message || err), 'err'); }
 }
 async function onQrSuccess() {
-  stopQrPoll();
   toast('登录成功', 'ok');
   closeQrModal();
   await loadMe();
   await loadPlaylists(true, true).catch(() => {});
 }
-function applyQrPollView(r) {
-  if (!r) return;
-  if (r.message && $('qr-status')) $('qr-status').textContent = r.message;
-  if (r.status === 'success') {
-    onQrSuccess();
-    return;
-  }
-  if (r.status === 'expired') stopQrPoll();
-  if ((r.limited || r.signer) && window.QsyyAndroid?.pollPassport && qrToken) {
-    try { window.QsyyAndroid.pollPassport(qrToken); } catch (_) {}
-  }
+function schedulePoll(token, delay) {
+  if (!token || token !== qrToken) return;
+  clearTimeout(qrPoll);
+  qrPoll = setTimeout(() => pollQr(token), Math.max(2800, delay || 0));
 }
-async function pollQr() {
-  if (!qrToken) return;
+
+function applyQrPollView(r, token) {
+  if (!token || token !== qrToken) return;
+  $('qr-status').textContent = r?.message || '暂时无法查询登录状态';
+  const verify = $('qr-verify');
+  verify.hidden = !r?.verifyUrl;
+  if (r?.verifyUrl) verify.href = r.verifyUrl;
+  else verify.removeAttribute('href');
+  if (r?.status === 'success') return onQrSuccess();
+  if (r?.status === 'expired') return stopQrPoll();
+  schedulePoll(token, r?.retryAfterMs);
+}
+
+async function pollQr(token) {
+  if (!token || token !== qrToken) return;
   try {
     if (window.QsyyAndroid?.pollPassport) {
-      try { window.QsyyAndroid.pollPassport(qrToken); } catch (_) {}
-      const r = await (await fetch(`/api/weblogin/poll?token=${encodeURIComponent(qrToken)}&peek=1`)).json();
-      applyQrPollView(r);
+      window.QsyyAndroid.pollPassport(token);
+      schedulePoll(token, 5000);
       return;
     }
-    if (window.QsyyDesktop?.pollPassport) {
-      const signed = await window.QsyyDesktop.pollPassport(qrToken);
-      applyQrPollView(signed);
-      return;
-    }
-    const r = await (await fetch(`/api/weblogin/poll?token=${encodeURIComponent(qrToken)}`)).json();
-    applyQrPollView(r);
-  } catch (err) {
-    if ($('qr-status')) $('qr-status').textContent = '轮询失败: ' + (err.message || err);
+    const view = window.QsyyDesktop?.pollPassport
+      ? await window.QsyyDesktop.pollPassport(token)
+      : await api('/api/weblogin/poll?token=' + encodeURIComponent(token));
+    applyQrPollView(view, token);
+  } catch {
+    applyQrPollView({ message: '暂时无法查询登录状态，稍后自动重试', retryAfterMs: 5000 }, token);
   }
 }
 async function startQr() {
   stopQrPoll();
-  qrToken = '';
+  const generation = qrGeneration;
+  $('qr-verify').hidden = true;
+  $('qr-verify').removeAttribute('href');
   if ($('qr-status')) $('qr-status').textContent = '正在获取二维码…';
   if ($('qr-image')) { $('qr-image').hidden = true; $('qr-image').removeAttribute('src'); }
   const folderBtn = $('qr-soda-folder');
   if (folderBtn) folderBtn.hidden = !window.QsyyAndroid?.pickSodaFolder;
   try {
     const r = await (await fetch('/api/weblogin/qr')).json();
+    if (generation !== qrGeneration) return cancelQr(r?.token);
     if (!r?.ok) { if ($('qr-status')) $('qr-status').textContent = r?.error || '二维码获取失败'; return; }
     qrToken = r.token || '';
     const src = qrImageSrc(r.qrcode, r.url);
@@ -113,12 +130,9 @@ async function startQr() {
     if ($('qr-status')) {
       $('qr-status').textContent = hasSignedPoller() ? '正在接通汽水登录通道…' : '等待扫码';
     }
-    if (qrToken) {
-      qrPoll = setInterval(pollQr, 2800);
-      pollQr();
-    }
-  } catch (err) {
-    if ($('qr-status')) $('qr-status').textContent = err.message || '二维码获取失败';
+    if (qrToken) pollQr(qrToken);
+  } catch {
+    if (generation === qrGeneration) $('qr-status').textContent = '二维码获取失败，请稍后重试';
   }
 }
 function openQrModal() {
@@ -128,9 +142,8 @@ function openQrModal() {
   requestAnimationFrame(() => m.classList.add('open'));
   startQr();
 }
-window.__qsyyOnQrSuccess = onQrSuccess;
-window.__qsyyOnQrPoll = function (payload) {
-  try { applyQrPollView(typeof payload === 'string' ? JSON.parse(payload) : payload); }
+window.__qsyyOnQrPoll = function (payload, token) {
+  try { applyQrPollView(typeof payload === 'string' ? JSON.parse(payload) : payload, token); }
   catch (_) {}
 };
 window.__qsyySodaImported = async function (ok) {

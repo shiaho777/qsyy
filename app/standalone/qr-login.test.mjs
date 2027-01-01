@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import {
   classifyQrPoll, collectCookies, cookieHeader, followRedirects, nextQrPollView,
-  qrPollShouldWait, qrScanHint, qrPollDetail, shouldFallbackToGet, checkQrconnectGetUrl,
+  reservePoll, finishPoll, qrPollShouldWait, qrScanHint, qrPollDetail, shouldFallbackToGet, checkQrconnectGetUrl,
   serializeQrPending, restoreQrPending, parseCookieHeader, pickWebSessionCookies,
   QR_PENDING_TTL_MS, aBogusFromUrl, isSignedPassportUrl, cookieMapFromBrowserCookies,
   shouldCommitQrSession, mergeCookiePayload, A_BOGUS_LENGTH,
@@ -249,4 +249,44 @@ test('qr-signer.html loads glue, waits for bdms, and requires 44-char a_bogus', 
   );
   assert.match(glue, /_SdkGlueInit/);
   assert.match(glue, /bdms\.js/);
+});
+
+test('2046 only offers explicit official verification and never authorizes a session', () => {
+  const check = verify_url => classifyQrPoll({ data: { status: 3, error_code: 2046, verify_url } });
+  assert.equal(check().status, 'need_verify');
+  assert.doesNotMatch(check().message, /再确认一次/);
+  assert.equal(check('https://api.qishui.com/verify').verifyUrl, 'https://api.qishui.com/verify');
+  for (const url of ['javascript:alert(1)', 'http://api.qishui.com/', 'https://api.qishui.com.invalid/', 'https://evil@api.qishui.com/']) {
+    assert.equal(check(url).verifyUrl, undefined);
+  }
+});
+
+test('poll reservation excludes overlap and increasing cooldown clears after recovery', () => {
+  const pending = {};
+  assert.ok(reservePoll(pending, 1000));
+  assert.ok(!reservePoll(pending, 7000));
+  const verify = finishPoll(pending, classifyQrPoll({ data: { error_code: 2046 } }), '', 7000);
+  assert.equal(verify.retryAfterMs, 5000);
+  assert.ok(!reservePoll(pending, 11999));
+  assert.ok(reservePoll(pending, 12000));
+  const limited = finishPoll(pending, classifyQrPoll({ error_code: 7 }), '', 12001);
+  assert.equal(limited.retryAfterMs, 10000);
+  assert.ok(!reservePoll(pending, 22000));
+  assert.ok(reservePoll(pending, 22001));
+  const next = finishPoll(pending, classifyQrPoll({ data: { status: 'new' } }), '', 22002);
+  assert.doesNotMatch(next.message, /限流|2046/);
+  assert.equal(next.limited, undefined);
+  assert.equal(pending.retries, 0);
+});
+
+test('429 respects Retry-After without a second GET, including after restart', () => {
+  assert.equal(shouldFallbackToGet({ status: 429 }), false);
+  const pending = { createdAt: 1000 };
+  reservePoll(pending, 1000);
+  const view = finishPoll(pending, classifyQrPoll(null, 429), '30', 1001);
+  assert.equal(view.retryAfterMs, 30000);
+  const restored = restoreQrPending(serializeQrPending([['test', pending]], 2000), 3000).get('test');
+  assert.equal(reservePoll(restored, 30000), false);
+  assert.equal(reservePoll(restored, 31001), true);
+  assert.equal(restored.pollId, 2);
 });

@@ -171,22 +171,23 @@ public class MainActivity extends AppCompatActivity {
     }
 
     void pollPassport(String token) {
-        if (passportPoller == null) passportPoller = new PassportPoller(this, this.serverUrl);
-        passportPoller.offer(token, result -> runOnUiThread(() -> {
-            if (webView == null || result == null) return;
-            if ("success".equals(result.optString("status"))) {
+        runOnUiThread(() -> {
+            if (passportPoller == null) passportPoller = new PassportPoller(this, this.serverUrl);
+            PassportPoller active = passportPoller;
+            active.offer(token, result -> runOnUiThread(() -> {
+                if (active != passportPoller || webView == null || result == null) return;
+                String payload = JSONObject.quote(result.toString());
                 webView.evaluateJavascript(
-                        "window.__qsyyOnQrSuccess && window.__qsyyOnQrSuccess()", null);
-                return;
-            }
-            String payload = JSONObject.quote(result.toString());
-            webView.evaluateJavascript(
-                    "window.__qsyyOnQrPoll && window.__qsyyOnQrPoll(" + payload + ")", null);
-        }));
+                        "window.__qsyyOnQrPoll && window.__qsyyOnQrPoll(" + payload + "," + JSONObject.quote(token) + ")", null);
+            }));
+        });
     }
 
     void stopPassportPoll() {
-        if (passportPoller != null) passportPoller.stop();
+        runOnUiThread(() -> {
+            if (passportPoller != null) passportPoller.stop();
+            passportPoller = null;
+        });
     }
 
     void notifySodaImported(boolean ok) {
@@ -237,6 +238,7 @@ public class MainActivity extends AppCompatActivity {
 
     @Override
     protected void onDestroy() {
+        stopPassportPoll();
         if (fileCallback != null) {
             fileCallback.onReceiveValue(null);
             fileCallback = null;
