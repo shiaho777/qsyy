@@ -58,7 +58,7 @@ android {
         applicationId = "com.shiaho777.qsyy"
         minSdk = 24
         targetSdk = 35
-        versionCode = 21
+        versionCode = 22
         versionName = "1.7.0"
         externalNativeBuild {
             cmake {
@@ -72,8 +72,6 @@ android {
         }
     }
 
-    // No signing config: CI assembles a debug-signed APK (runnable out of the
-    // box); release builds with a real keystore are a maintainer step.
     buildTypes {
         release {
             isMinifyEnabled = false
@@ -108,7 +106,7 @@ tasks.configureEach {
     if (name.contains("CMake") || name.contains("externalNative") || name.contains("Jni")) {
         dependsOn("fetchLibnode")
     }
-    if (name.contains("merge") && name.contains("Assets")) {
+    if (name == "preBuild") {
         dependsOn("syncQsyyRuntime")
     }
 }

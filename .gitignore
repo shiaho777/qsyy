@@ -37,3 +37,9 @@ android/local.properties
 android/.gradle/
 desktop/dist/
 desktop/node_modules/
+*.keystore
+*.jks
+*.p12
+*.pfx
+*.apk
+*.apk.idsig
