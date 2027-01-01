@@ -8,7 +8,6 @@ async function api(path, options) {
 
 function bindUserActions() {
   if ($('web-login')) $('web-login').onclick = e => { e.preventDefault(); openQrModal(); };
-  if ($('soda-folder')) $('soda-folder').onclick = e => { e.preventDefault(); pickSodaFolder(); };
   if ($('web-logout')) $('web-logout').onclick = async e => {
     e.preventDefault();
     try { await api('/api/weblogin/logout', { method: 'POST' }); }
@@ -52,9 +51,16 @@ async function loadMe() {
   } else {
     box.innerHTML = `
       <div class="user-copy"><div class="name">${state.loginUnavailable ? '暂时无法验证登录' : '未登录汽水'}</div>
-      <div class="hint">${androidLoginHint()}</div></div>
-      <button id="web-login" class="user-btn" type="button">扫码登录</button>
-      ${window.QsyyAndroid?.pickSodaFolder ? '<button id="soda-folder" class="user-btn" type="button">授权目录</button>' : ''}`;
+      <div class="hint">${phoneApp ? '可直接播放本机音乐' : '本地库仍可播放'}</div></div>
+      <button id="web-login" class="user-btn" type="button">${phoneApp ? '登录' : '扫码登录'}</button>`;
+  }
+  if (phoneApp) {
+    $('phone-login').textContent = state.onlineAvailable ? '刷新我的歌单' : '登录汽水音乐';
+    $('phone-intro').textContent = state.onlineAvailable
+      ? '已登录。可以刷新歌单，或直接播放手机里的音乐。'
+      : '登录后就能听汽水歌单，也可以直接播放手机里的音乐。';
+    $('refresh').classList.toggle('hidden', !state.onlineAvailable);
+    $('export-btn').classList.toggle('hidden', !state.onlineAvailable);
   }
   bindUserActions();
 }
@@ -89,7 +95,7 @@ async function loadPlaylists(openSaved = true, fresh = false, autoOpen = true) {
   });
   armImgs($('playlists'));
   loadMe();
-  if (target && autoOpen && (fresh || !state.storeView)) await openPlaylist(target, openSaved);
+  if (target && autoOpen && (fresh || (!state.storeView && !state.current?.phone))) await openPlaylist(target, openSaved);
 }
 
 async function openPlaylist(pl, resume = false) {
@@ -114,8 +120,12 @@ async function openPlaylist(pl, resume = false) {
   // which lands the view mid-list with the hero off-screen; start clean.
   document.querySelector('.main').scrollTop = 0;
   history.scrollRestoration = 'manual';
+  releasePhoneFiles();
+  const opened = state.current;
   await loadMore();
+  if (state.current !== opened) return;
   await restorePlaylistOrder();
+  if (state.current !== opened) return;
   if (resume) {
     const last = ls.get('lastTrack', null);
     if (last && last.playlistId === pl.id && (!last.context || last.context === 'playlist')) {
@@ -138,9 +148,9 @@ function renderHero() {
   const cur = state.current;
   if (!cur) return;
   const playing = state.queue[state.queueIndex];
-  const sameCtx = !playing || !state.queueContext || state.queueContext === (cur.kind === 'store' ? `store:${cur.storeName}` : 'playlist');
+  const sameCtx = !playing || !state.queueContext || state.queueContext === playbackContext(cur);
   const heroCover = (sameCtx ? trackCoverUrl(playing, 300) : '') || (cur.cover ? coverUrl(cur.cover, 300) : '') || cur.coverUrl || '';
-  const kicker = playing && sameCtx && !audio.paused ? '<span class="live-dot"></span>正在播放' : (cur.kind === 'store' ? '缓存库' : 'PLAYLIST');
+  const kicker = playing && sameCtx && !audio.paused ? '<span class="live-dot"></span>正在播放' : (cur.phone ? '本机音乐' : cur.kind === 'store' ? '缓存库' : 'PLAYLIST');
   $('hero').innerHTML = `
     <div class="hero-cover-wrap"><img id="hero-cover" class="hero-cover" src="${heroCover}" alt="" data-url="${heroCover}"></div>
     <div class="hero-info">
@@ -175,9 +185,9 @@ function renderHero() {
 function updateHeroPlayback() {
   const t = state.queue[state.queueIndex];
   const cur = state.current;
-  const sameCtx = !t || !state.queueContext || state.queueContext === (cur?.kind === 'store' ? `store:${cur.storeName}` : 'playlist');
+  const sameCtx = !t || !state.queueContext || state.queueContext === playbackContext(cur);
   const kicker = $('hero-kicker');
-  if (kicker) kicker.innerHTML = t && sameCtx && !audio.paused ? '<span class="live-dot"></span>正在播放' : (cur?.kind === 'store' ? '缓存库' : 'PLAYLIST');
+  if (kicker) kicker.innerHTML = t && sameCtx && !audio.paused ? '<span class="live-dot"></span>正在播放' : (cur?.phone ? '本机音乐' : cur?.kind === 'store' ? '缓存库' : 'PLAYLIST');
   const url = sameCtx ? trackCoverUrl(t, 300) : '';
   if (!url) return;
   let img = $('hero-cover');
@@ -205,6 +215,10 @@ function updateHeroSub() {
   const cur = state.current;
   const el = $('hero-sub');
   if (!el || !cur) return;
+  if (cur.phone) {
+    el.textContent = cur.tracks.length + ' 首 · 仅本次打开';
+    return;
+  }
   if (cur.kind === 'store') {
     const mb = Number(cur.storeMeta?.size) || cur.tracks.reduce((n, t) => n + (Number(t.size) || 0), 0);
     el.textContent = `${cur.tracks.length} 首${mb ? ` · ${(mb / 1048576).toFixed(1)}MB` : ''}${cur.storeMeta?.active ? ' · 写入' : ''}`;
@@ -228,6 +242,7 @@ async function loadMore() {
   try {
     const search = new URLSearchParams({ playlist_id: cur.id, cursor: cur.cursor, count: 100 });
     const data = await api(`/api/playlist/${cur.id}?${search}`);
+    if (state.current !== cur) return;
     const startIdx = cur.tracks.length;
       const items = (data?.media_resources || [])
       .filter(m => m?.type === 'track' && m?.entity?.track_wrapper?.track)
@@ -250,6 +265,7 @@ async function loadMore() {
     else appendRows(items, startIdx);
     updateHeroSub();
   } catch (e) {
+    if (state.current !== cur) return;
     toast(`歌单加载失败:${e.message}`, 'err');
   }
   cur.loading = false;

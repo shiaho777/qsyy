@@ -1,20 +1,17 @@
 package com.shiaho777.qsyy;
 
-import android.Manifest;
 import android.annotation.SuppressLint;
-import android.app.Activity;
 import android.app.DownloadManager;
 import android.content.ActivityNotFoundException;
+import android.content.ClipData;
 import android.content.ContentValues;
 import android.content.Intent;
-import android.content.SharedPreferences;
 import android.graphics.Color;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
 import android.provider.MediaStore;
-import android.provider.Settings;
 import android.view.Gravity;
 import android.webkit.JavascriptInterface;
 import android.webkit.URLUtil;
@@ -28,6 +25,9 @@ import android.widget.TextView;
 import androidx.activity.result.ActivityResultLauncher;
 import androidx.activity.result.contract.ActivityResultContracts;
 import androidx.appcompat.app.AppCompatActivity;
+import androidx.core.graphics.Insets;
+import androidx.core.view.ViewCompat;
+import androidx.core.view.WindowInsetsCompat;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.IOException;
@@ -47,6 +47,8 @@ public class MainActivity extends AppCompatActivity {
     private TextView status;
     private ValueCallback<Uri[]> fileCallback;
     private PassportPoller passportPoller;
+    private LoginImage loginImage;
+    private boolean playbackStarted;
     private String serverUrl = "http://127.0.0.1:18790";
 
     private final ActivityResultLauncher<Intent> fileChooser =
@@ -54,6 +56,14 @@ public class MainActivity extends AppCompatActivity {
                 ValueCallback<Uri[]> callback = fileCallback;
                 fileCallback = null;
                 if (callback == null) return;
+                Intent data = result.getData();
+                ClipData selected = data == null ? null : data.getClipData();
+                if (result.getResultCode() == RESULT_OK && selected != null) {
+                    Uri[] files = new Uri[selected.getItemCount()];
+                    for (int i = 0; i < files.length; i++) files[i] = selected.getItemAt(i).getUri();
+                    callback.onReceiveValue(files);
+                    return;
+                }
                 callback.onReceiveValue(WebChromeClient.FileChooserParams.parseResult(
                         result.getResultCode(), result.getData()));
             });
@@ -61,22 +71,6 @@ public class MainActivity extends AppCompatActivity {
     private final ActivityResultLauncher<String> notifyPermission =
             registerForActivityResult(new ActivityResultContracts.RequestPermission(), granted -> {
                 if (granted) startPlaybackService();
-            });
-
-    private final ActivityResultLauncher<String> storagePermission =
-            registerForActivityResult(new ActivityResultContracts.RequestPermission(), granted -> {});
-
-    private final ActivityResultLauncher<Uri> sodaTree =
-            registerForActivityResult(new ActivityResultContracts.OpenDocumentTree(), uri -> {
-                if (uri == null) return;
-                try {
-                    getContentResolver().takePersistableUriPermission(
-                            uri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
-                } catch (SecurityException ignored) {}
-                new Thread(() -> {
-                    boolean ok = SodaProbe.importFromTree(this, uri);
-                    runOnUiThread(() -> notifySodaImported(ok));
-                }, "qsyy-soda-import").start();
             });
 
     @Override
@@ -104,6 +98,14 @@ public class MainActivity extends AppCompatActivity {
         this.serverUrl = serverUrl;
         webView = new WebView(this);
         setContentView(webView);
+        if (Build.VERSION.SDK_INT >= 35) {
+            ViewCompat.setOnApplyWindowInsetsListener(findViewById(android.R.id.content), (view, insets) -> {
+                Insets bars = insets.getInsets(WindowInsetsCompat.Type.systemBars() | WindowInsetsCompat.Type.displayCutout());
+                view.setPadding(bars.left, bars.top, bars.right, bars.bottom);
+                return insets;
+            });
+            ViewCompat.requestApplyInsets(webView);
+        }
 
         WebSettings s = webView.getSettings();
         s.setJavaScriptEnabled(true);
@@ -130,7 +132,11 @@ public class MainActivity extends AppCompatActivity {
                 if (fileCallback != null) fileCallback.onReceiveValue(null);
                 fileCallback = callback;
                 try {
-                    fileChooser.launch(params.createIntent());
+                    Intent picker = params.createIntent();
+                    if (params.getMode() == FileChooserParams.MODE_OPEN_MULTIPLE) {
+                        picker.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+                    }
+                    fileChooser.launch(picker);
                     return true;
                 } catch (ActivityNotFoundException error) {
                     fileCallback = null;
@@ -154,20 +160,15 @@ public class MainActivity extends AppCompatActivity {
         });
         // Only this origin is loaded. The bridge copies an app-private export
         // into the system Downloads collection; it refuses any other path.
+        loginImage = new LoginImage(this);
         webView.addJavascriptInterface(new AndroidBridge(this), "QsyyAndroid");
         webView.loadUrl(serverUrl);
-        ensurePlaybackService();
-        passportPoller = new PassportPoller(this, serverUrl);
-        maybeAskSodaStorage(false);
-        new Thread(() -> SodaProbe.importFromReadableRoots(this), "qsyy-soda-probe").start();
     }
 
-    void openSodaFolderPicker() {
-        try {
-            sodaTree.launch(null);
-        } catch (ActivityNotFoundException error) {
-            maybeAskSodaStorage(true);
-        }
+    @Override
+    protected void onResume() {
+        super.onResume();
+        if (webView != null) webView.evaluateJavascript("window.qsyyResumeLogin?.()", null);
     }
 
     void pollPassport(String token) {
@@ -187,40 +188,13 @@ public class MainActivity extends AppCompatActivity {
         runOnUiThread(() -> {
             if (passportPoller != null) passportPoller.stop();
             passportPoller = null;
+            if (loginImage != null) loginImage.clear();
         });
     }
 
-    void notifySodaImported(boolean ok) {
-        if (webView == null) return;
-        webView.evaluateJavascript(
-                "window.__qsyySodaImported && window.__qsyySodaImported(" + ok + ")", null);
-    }
-
-    void maybeAskSodaStorage(boolean force) {
-        if (Build.VERSION.SDK_INT < 30) {
-            if (checkSelfPermission(Manifest.permission.READ_EXTERNAL_STORAGE)
-                    != android.content.pm.PackageManager.PERMISSION_GRANTED) {
-                storagePermission.launch(Manifest.permission.READ_EXTERNAL_STORAGE);
-            }
-            return;
-        }
-        if (Environment.isExternalStorageManager()) return;
-        if (!force && !SodaProbe.installed(this)) return;
-        SharedPreferences prefs = getSharedPreferences("qsyy", MODE_PRIVATE);
-        if (!force && prefs.getBoolean("askedAllFiles", false)) return;
-        prefs.edit().putBoolean("askedAllFiles", true).apply();
-        try {
-            Intent intent = new Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION);
-            intent.setData(Uri.parse("package:" + getPackageName()));
-            startActivity(intent);
-        } catch (ActivityNotFoundException error) {
-            try {
-                startActivity(new Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION));
-            } catch (ActivityNotFoundException ignored) {}
-        }
-    }
-
     private void ensurePlaybackService() {
+        if (playbackStarted || isFinishing() || isDestroyed()) return;
+        playbackStarted = true;
         if (Build.VERSION.SDK_INT >= 33
                 && checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS)
                 != android.content.pm.PackageManager.PERMISSION_GRANTED) {
@@ -232,7 +206,9 @@ public class MainActivity extends AppCompatActivity {
 
     private void startPlaybackService() {
         try {
-            startForegroundService(new Intent(this, PlaybackService.class));
+            Intent intent = new Intent(this, PlaybackService.class);
+            if (Build.VERSION.SDK_INT >= 26) startForegroundService(intent);
+            else startService(intent);
         } catch (RuntimeException ignored) {}
     }
 
@@ -252,53 +228,75 @@ public class MainActivity extends AppCompatActivity {
 
     @Override
     public void onBackPressed() {
+        if (webView == null) {
+            leavePage();
+            return;
+        }
+        webView.evaluateJavascript("window.qsyyBack && window.qsyyBack()", handled -> {
+            if (!"true".equals(handled) && !isFinishing() && !isDestroyed()) leavePage();
+        });
+    }
+
+    private void leavePage() {
         if (webView != null && webView.canGoBack()) webView.goBack();
         else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) finishAfterTransition();
         else super.onBackPressed();
     }
 
     static final class AndroidBridge {
-        private final Activity activity;
+        private final MainActivity activity;
 
-        AndroidBridge(Activity activity) {
+        AndroidBridge(MainActivity activity) {
             this.activity = activity;
         }
 
         @JavascriptInterface
-        public String sodaStatus() {
-            return SodaProbe.statusJson(activity);
+        public void playbackStarted() {
+            activity.runOnUiThread(activity::ensurePlaybackService);
         }
 
         @JavascriptInterface
-        public void requestSodaAccess() {
-            activity.runOnUiThread(() -> {
-                if (activity instanceof MainActivity) {
-                    ((MainActivity) activity).maybeAskSodaStorage(true);
-                }
-            });
+        public boolean saveLoginImage(String data) {
+            return activity.loginImage.save(data);
         }
 
         @JavascriptInterface
-        public void pickSodaFolder() {
-            activity.runOnUiThread(() -> {
-                if (activity instanceof MainActivity) {
-                    ((MainActivity) activity).openSodaFolderPicker();
-                }
-            });
+        public boolean openLogin(String url) {
+            if (url == null || url.length() > 4096) return false;
+            Uri uri = Uri.parse(url);
+            if (!"https".equals(uri.getScheme()) || !"bff-pc.qishui.com".equals(uri.getEncodedAuthority())
+                    || !"/light/invoke/scan_login".equals(uri.getEncodedPath())
+                    || uri.getQueryParameter("token") == null) return false;
+            try {
+                Intent intent = new Intent(Intent.ACTION_VIEW, uri).setPackage("com.luna.music");
+                intent.addCategory(Intent.CATEGORY_BROWSABLE);
+                activity.startActivity(intent);
+                return true;
+            } catch (ActivityNotFoundException | SecurityException error) {
+                return false;
+            }
+        }
+
+        @JavascriptInterface
+        public boolean openMusicApp() {
+            Intent intent = activity.getPackageManager().getLaunchIntentForPackage("com.luna.music");
+            if (intent == null) return false;
+            try {
+                activity.startActivity(intent);
+                return true;
+            } catch (ActivityNotFoundException | SecurityException error) {
+                return false;
+            }
         }
 
         @JavascriptInterface
         public void pollPassport(String token) {
-            if (activity instanceof MainActivity) {
-                ((MainActivity) activity).pollPassport(token);
-            }
+            activity.pollPassport(token);
         }
 
         @JavascriptInterface
         public void stopPassportPoll() {
-            if (activity instanceof MainActivity) {
-                ((MainActivity) activity).stopPassportPoll();
-            }
+            activity.stopPassportPoll();
         }
 
         @JavascriptInterface

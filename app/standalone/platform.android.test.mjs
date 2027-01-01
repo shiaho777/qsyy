@@ -1,64 +1,36 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
-import {
-  androidSodaDataCandidates, probeAndroidSoda, androidImportedCookiesPath, pickAndroidCookiesPath,
-} from './platform.mjs';
 
-test('android soda candidates sit under Android/data/com.luna.music', () => {
-  const found = androidSodaDataCandidates(['/storage/emulated/0', '/sdcard']);
-  assert.deepEqual(found, [
-    path.join('/storage/emulated/0', 'Android', 'data', 'com.luna.music'),
-    path.join('/sdcard', 'Android', 'data', 'com.luna.music'),
-  ]);
+test('Android runs with no client directories and keeps previous private imports usable', async t => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'qsyy-android-'));
+  const before = { ...process.env };
+  t.after(() => {
+    for (const key of ['QSYY_PLATFORM', 'QSYY_HOME', 'QSYY_COOKIES_DB']) {
+      if (before[key] === undefined) delete process.env[key];
+      else process.env[key] = before[key];
+    }
+    fs.rmSync(home, { recursive: true, force: true });
+  });
+  process.env.QSYY_PLATFORM = 'android';
+  process.env.QSYY_HOME = home;
+  delete process.env.QSYY_COOKIES_DB;
+  const mobile = await import('./platform.mjs?android');
+  assert.deepEqual(mobile.CLIENT_DATA, { data: '', cache: '', cookies: '', cookiesKind: 'none' });
+  assert.equal(mobile.resolveClientCookiesPath(), '');
+  assert.equal(mobile.openClient(), null);
+  assert.equal(mobile.nodeChildLaunch(), null);
+  const file = path.join(home, 'soda-import', 'Cookies');
+  fs.mkdirSync(path.dirname(file));
+  fs.writeFileSync(file, '');
+  assert.equal(mobile.resolveClientCookiesPath(), file);
+  fs.unlinkSync(file);
+  assert.equal(mobile.resolveClientCookiesPath(), '');
 });
 
-test('probeAndroidSoda reports a readable data dir when readdir works', () => {
-  const base = '/storage/emulated/0/Android/data/com.luna.music';
-  const fake = {
-    existsSync(p) { return p === base; },
-    readdirSync(p) { if (p !== base) throw new Error('blocked'); return ['cache', 'files']; },
-  };
-  const hit = probeAndroidSoda(fake, ['/storage/emulated/0']);
-  assert.equal(hit.found, true);
-  assert.equal(hit.readable, true);
-  assert.equal(hit.path, base);
-});
-
-test('probeAndroidSoda distinguishes exists-but-unlistable sandbox dirs', () => {
-  const base = '/storage/emulated/0/Android/data/com.luna.music';
-  const fake = {
-    existsSync(p) { return p === base; },
-    readdirSync() { throw Object.assign(new Error('EACCES'), { code: 'EACCES' }); },
-  };
-  const hit = probeAndroidSoda(fake, ['/storage/emulated/0']);
-  assert.equal(hit.found, true);
-  assert.equal(hit.readable, false);
-  assert.equal(hit.path, base);
-});
-
-test('probeAndroidSoda is empty when soda data is not on shared storage', () => {
-  const fake = { existsSync() { return false; }, readdirSync() { return []; } };
-  const hit = probeAndroidSoda(fake, ['/storage/emulated/0']);
-  assert.equal(hit.found, false);
-  assert.equal(hit.readable, false);
-});
-
-test('androidImportedCookiesPath sits under the qsyy home soda-import folder', () => {
-  assert.equal(
-    androidImportedCookiesPath('/data/user/0/com.shiaho777.qsyy/files'),
-    path.join('/data/user/0/com.shiaho777.qsyy/files', 'soda-import', 'Cookies'),
-  );
-});
-
-test('pickAndroidCookiesPath prefers a copied Cookies file over an unlistable sandbox', () => {
-  assert.equal(
-    pickAndroidCookiesPath({ imported: '/data/qsyy/soda-import/Cookies', probedCookies: '' }),
-    '/data/qsyy/soda-import/Cookies',
-  );
-  assert.equal(
-    pickAndroidCookiesPath({ imported: '', probedCookies: '/sdcard/Android/data/com.luna.music/Cookies' }),
-    '/sdcard/Android/data/com.luna.music/Cookies',
-  );
-  assert.equal(pickAndroidCookiesPath({ imported: '', probedCookies: '' }), '');
+test('Android does not request broad storage access', () => {
+  const manifest = fs.readFileSync(new URL('../../android/app/src/main/AndroidManifest.xml', import.meta.url), 'utf8');
+  assert.doesNotMatch(manifest, /MANAGE_EXTERNAL_STORAGE|READ_EXTERNAL_STORAGE|READ_MEDIA_AUDIO|requestLegacyExternalStorage/);
 });

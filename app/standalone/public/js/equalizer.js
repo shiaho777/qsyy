@@ -74,7 +74,7 @@ async function refreshTrackEffects() {
   const t = state.queue[state.queueIndex];
   if (!t) { renderFxOptions(); return; }
   try {
-    const r = await (await fetch(`/api/effects/${t.id}`)).json();
+    const r = await (await fetch(t.phone ? '/api/effects' : `/api/effects/${t.id}`)).json();
     state.trackEffects = r.effects || [];
   } catch (_) { state.trackEffects = []; }
   // 对齐客户端行为:当前音效在新歌上不可用时自动关闭

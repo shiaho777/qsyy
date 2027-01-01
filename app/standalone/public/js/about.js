@@ -100,7 +100,7 @@ setInterval(loadStats, 10 * 60 * 1000);
     // 写入库可能是隐藏暂存(.transient,不在列表):落到第一个真库,没有则提示
     const target = (r.sets || []).find(s => s.name === r.active) || (r.sets || [])[0];
     if (target) openStoreView(target.name);
-    else toast('还没有缓存库 — 点「我的缓存」的 ＋ 同步或导入', 'err');
+    else toast(phoneApp ? '请从「我的缓存」旁的 ＋ 新建或导入' : '还没有缓存库 — 点「我的缓存」的 ＋ 同步或导入', 'err');
   };
   if ($('check-update')) $('check-update').onclick = checkUpdate;
   // 选完文件 → 弹窗里问 合并/替换(单入口导入);＋ 的"导入压缩包"走自动取名建新库
@@ -108,6 +108,10 @@ setInterval(loadStats, 10 * 60 * 1000);
     const file = e.target.files?.[0];
     e.target.value = '';
     if (!file) return;
+    if (phoneApp && !/\.(zip|tar)$/i.test(file.name)) {
+      toast('请选择 ZIP 歌单包或 TAR 缓存备份', 'err');
+      return;
+    }
     if (pendingImportTarget === 'new') {
       pendingImportTarget = null;
       toast(`正在导入「${file.name}」(${(file.size / 1048576).toFixed(1)}MB)…`);
@@ -117,7 +121,8 @@ setInterval(loadStats, 10 * 60 * 1000);
         if (r?.ok) {
           toast(`已导入缓存库「${r.set}」`, 'ok');
           ls.set('storeView', r.set);
-          setTimeout(() => location.reload(), 500);
+          if (phoneApp) await openStoreView(r.set);
+          else setTimeout(() => location.reload(), 500);
         } else toast('导入失败:' + (r?.error || '文件格式不正确'), 'err');
       } catch (err) { toast('导入失败:' + err.message, 'err'); }
       return;
@@ -139,7 +144,43 @@ setInterval(loadStats, 10 * 60 * 1000);
   if (qrModal) qrModal.addEventListener('click', e => { if (e.target === qrModal) closeQrModal(); });
   if ($('qr-close')) $('qr-close').onclick = closeQrModal;
   if ($('qr-refresh')) $('qr-refresh').onclick = startQr;
-  if ($('qr-soda-folder')) $('qr-soda-folder').onclick = pickSodaFolder;
+  if (phoneApp) {
+    window.qsyyBack = () => {
+      if (qrModal.classList.contains('open')) closeQrModal();
+      else if (npOpen) closeNowPlaying();
+      else if (sidebar?.classList.contains('open')) setDrawer(false);
+      else return false;
+      return true;
+    };
+    document.body.classList.add('phone-welcome', 'phone-app');
+    $('phone-start').classList.remove('hidden');
+    $('phone-files').classList.remove('hidden');
+    $('p-artist').textContent = '点一首歌开始播放';
+    $('phone-files').onclick = $('phone-play').onclick = () => {
+      setDrawer(false);
+      $('phone-audio').click();
+    };
+    $('phone-audio').onchange = e => {
+      if (e.target.files?.length) openPhoneFiles(e.target.files);
+      e.target.value = '';
+    };
+    $('phone-login').onclick = async () => {
+      if (!state.onlineAvailable) return openQrModal();
+      try {
+        await loadPlaylists(true, true);
+        if (!state.playlists.length) toast('没有找到歌单，可以先打开本机音乐');
+      } catch { toast('暂时无法加载歌单，请稍后重试', 'err'); }
+    };
+    $('phone-import').onclick = () => $('store-import-btn').click();
+    $('phone-authorize').onclick = openPhoneLogin;
+    $('phone-save').onclick = savePhoneQr;
+    $('store-sync-btn').classList.add('hidden');
+    $('store-add-btn').title = '新建缓存库或导入歌单包';
+    $('store-new-dir').classList.add('hidden');
+    $('restore-file').accept = '*/*';
+    $('user').addEventListener('click', () => setDrawer(false));
+    $('store-import-btn').addEventListener('click', () => setDrawer(false));
+  }
 
   // ---------------------------------------------------------------- export wizard bindings
   if ($('export-btn')) $('export-btn').onclick = openExportWizard;
@@ -291,14 +332,21 @@ setInterval(loadStats, 10 * 60 * 1000);
     loadMe().catch(() => {});
     // 首页是汽水歌单,成员来自歌单接口。缓存库是同一套界面的另一种打开方式,
     // 不在启动时新建,也不用磁盘文件代替歌单。
-    try { await loadPlaylists(true); } catch (_) {}
-    if (!state.current) {
+    if (phoneApp) {
+      await loadStores();
+      const saved = state.storeSets.find(item => item.name === ls.get('storeView', ''));
+      const library = saved || state.storeSets.find(item => item.active) || state.storeSets[0];
+      if (library && !state.current) await openStoreView(library.name);
+    }
+    try { await loadPlaylists(true, false, !phoneApp || !state.current); } catch (_) {}
+    if (!phoneApp && !state.current) {
       const r = await fetch('/api/store/sets').then(x => x.json()).catch(() => null);
       const sets = r?.sets || [];
       const preferred = ls.get('storeView', '');
       const pick = sets.find(s => s.name === preferred) || sets.find(s => s.active) || sets[0];
       if (pick) await openStoreView(pick.name);
     }
+    if (state.current?.phone) return;
     if (!restoreQueue()) {
       const saved = ls.get('lastTrack', null);
       // queue restore happens after playlist loads in openPlaylist resume path

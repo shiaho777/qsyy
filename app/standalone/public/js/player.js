@@ -1,31 +1,11 @@
 // ---------------------------------------------------------------- online availability (client session)
 
-function sodaBridgeStatus() {
-  try {
-    const raw = window.QsyyAndroid?.sodaStatus?.();
-    return raw ? JSON.parse(raw) : null;
-  } catch (_) { return null; }
-}
-
-function androidLoginHint() {
-  const soda = sodaBridgeStatus() || state.sodaProbe;
-  if (!window.QsyyAndroid && !soda) return '本地库仍可播放';
-  if (soda?.imported) return '已导入汽水登录文件，正在读取';
-  if (soda?.readable) return '已找到汽水共享目录。登录文件若在里面会自动读；否则请扫码';
-  if (soda?.installed || soda?.found) {
-    return '汽水已安装。安卓里每个 App 是独立用户，qsyy 读不了汽水的私有目录；Mac 能免扫码是因为桌面程序共用同一个用户目录。请扫码，或授权汽水数据目录';
-  }
-  if (soda?.installed === false) return '未检测到汽水音乐。安装后可扫码同步歌单，或授权它的数据目录';
-  return '用汽水音乐扫码后可同步歌单、在线播放';
-}
-
 async function refreshWebLogin() {
   try {
     const r = await (await fetch('/api/weblogin/status')).json();
     state.onlineAvailable = Boolean(r.clientSession) || Boolean(r.loggedIn);
     state.loginUnavailable = r.unavailable;
     state.webLogin = r.loggedIn;
-    if (r.soda) state.sodaProbe = r.soda;
   } catch (_) { state.onlineAvailable = state.webLogin = false; state.loginUnavailable = true; }
   updateFootHint();
 }
@@ -41,6 +21,34 @@ function qrImageSrc(qrcode, url) {
 let qrPoll = null;
 let qrToken = '';
 let qrGeneration = 0;
+let qrLoginUrl = '';
+function phoneQrReady(ready) {
+  $('phone-authorize').disabled = !ready;
+  $('phone-save').disabled = !ready;
+}
+function openPhoneLogin() {
+  if (!qrToken || !qrLoginUrl) return;
+  const opened = window.QsyyAndroid.openLogin(qrLoginUrl);
+  $('phone-guide').textContent = opened
+    ? '确认后返回 qsyy。若没有出现确认页，可尝试从相册识别二维码。'
+    : '未能直达确认页。请检查汽水音乐是否已安装，或暂存后用扫一扫从相册识别。';
+}
+function savePhoneQr() {
+  const image = $('qr-image');
+  if (!qrToken || !image.naturalWidth) return;
+  const canvas = document.createElement('canvas');
+  canvas.width = canvas.height = 768;
+  canvas.getContext('2d').drawImage(image, 0, 0, 768, 768);
+  if (!window.QsyyAndroid.saveLoginImage(canvas.toDataURL('image/png').split(',')[1])) {
+    $('phone-guide').textContent = '无法暂存图片。可以截屏后用汽水音乐的扫一扫识别，或用另一部手机扫码。';
+    return;
+  }
+  $('phone-guide').textContent = '二维码已暂存。请在汽水音乐的扫一扫中选择相册里的二维码，确认后返回。';
+  if (!window.QsyyAndroid.openMusicApp()) $('phone-guide').textContent = '二维码已暂存。未能打开汽水音乐，请确认已安装，或用另一部手机扫码。';
+}
+window.qsyyResumeLogin = () => {
+  if (qrToken && phoneApp) pollQr(qrToken);
+};
 function cancelQr(token) {
   if (!token) return;
   fetch('/api/weblogin/cancel', {
@@ -52,6 +60,8 @@ function stopQrPoll() {
   clearTimeout(qrPoll);
   const token = qrToken;
   qrToken = '';
+  qrLoginUrl = '';
+  if (phoneApp) phoneQrReady(false);
   cancelQr(token);
   try { window.QsyyAndroid?.stopPassportPoll?.(); } catch {}
   try { if (token) window.QsyyDesktop?.stopPassportPoll?.(token); } catch {}
@@ -63,12 +73,9 @@ function closeQrModal() {
   stopQrPoll();
   const m = $('qr-modal');
   if (!m) return;
+  m.setAttribute('aria-hidden', 'true');
   m.classList.remove('open');
   setTimeout(() => { if (!m.classList.contains('open')) m.classList.add('hidden'); }, 220);
-}
-function pickSodaFolder() {
-  try { window.QsyyAndroid?.pickSodaFolder?.(); }
-  catch (err) { toast('无法打开目录选择:' + (err.message || err), 'err'); }
 }
 async function onQrSuccess() {
   toast('登录成功', 'ok');
@@ -117,16 +124,25 @@ async function startQr() {
   $('qr-verify').removeAttribute('href');
   if ($('qr-status')) $('qr-status').textContent = '正在获取二维码…';
   if ($('qr-image')) { $('qr-image').hidden = true; $('qr-image').removeAttribute('src'); }
-  const folderBtn = $('qr-soda-folder');
-  if (folderBtn) folderBtn.hidden = !window.QsyyAndroid?.pickSodaFolder;
+  if (phoneApp) {
+    $('phone-qr').classList.remove('hidden');
+    $('qr-title').textContent = '登录汽水音乐';
+    $('qr-hint').textContent = '用本机汽水音乐确认，或用另一部手机扫码。若显示电脑登录，请核对设备名 qsyy Android，无需电脑。';
+    $('phone-guide').textContent = '若汽水扫一扫支持相册，可暂存后选图识别。关闭时会删除本机图片，请勿分享或同步。';
+  }
   try {
     const r = await (await fetch('/api/weblogin/qr')).json();
     if (generation !== qrGeneration) return cancelQr(r?.token);
-    if (!r?.ok) { if ($('qr-status')) $('qr-status').textContent = r?.error || '二维码获取失败'; return; }
+    if (!r?.ok) {
+      $('qr-status').textContent = phoneApp ? '无法获取登录码，请联网后点「换一张码」。离线可听本机音乐。' : r?.error || '二维码获取失败';
+      return;
+    }
     qrToken = r.token || '';
+    qrLoginUrl = r.url || '';
+    if (phoneApp) $('qr-image').onload = () => phoneQrReady(Boolean(qrToken && qrLoginUrl));
     const src = qrImageSrc(r.qrcode, r.url);
     if (src && $('qr-image')) { $('qr-image').src = src; $('qr-image').hidden = false; }
-    if ($('qr-hint') && r.hint) $('qr-hint').textContent = r.hint;
+    if (!phoneApp && $('qr-hint') && r.hint) $('qr-hint').textContent = r.hint;
     if ($('qr-status')) {
       $('qr-status').textContent = hasSignedPoller() ? '正在接通汽水登录通道…' : '等待扫码';
     }
@@ -138,6 +154,7 @@ async function startQr() {
 function openQrModal() {
   const m = $('qr-modal');
   if (!m) return;
+  m.setAttribute('aria-hidden', 'false');
   m.classList.remove('hidden');
   requestAnimationFrame(() => m.classList.add('open'));
   startQr();
@@ -146,16 +163,11 @@ window.__qsyyOnQrPoll = function (payload, token) {
   try { applyQrPollView(typeof payload === 'string' ? JSON.parse(payload) : payload, token); }
   catch (_) {}
 };
-window.__qsyySodaImported = async function (ok) {
-  toast(ok ? '已导入汽水登录文件，正在读取' : '这个目录里没有找到 Cookies 文件。可改选汽水数据目录，或继续扫码', ok ? 'ok' : 'err');
-  await loadMe();
-};
-
 function decoratePlayingRow() {
   const current = state.queue[state.queueIndex];
   // 高亮仅作用于"播放来源上下文 == 当前浏览上下文":库视图播的歌不串染
   // 歌单里同 id 的行(反之亦然)——它们只是同名曲目,不是同一次播放
-  const viewCtx = state.storeView ? `store:${state.storeView.name}` : 'playlist';
+  const viewCtx = playbackContext();
   const sameCtx = !state.queueContext || state.queueContext === viewCtx;
   document.querySelectorAll('.track').forEach(el => {
     el.classList.toggle('playing', Boolean(current) && sameCtx && el.dataset.id === current.id);
@@ -383,7 +395,7 @@ const cacheQueued = new Set();
 let cacheBusy = false;
 function requestCacheStatus(ids) {
   for (const id of ids) {
-    if (id && !state.cacheStatus.has(id) && !cacheQueued.has(id)) {
+    if (id && !String(id).startsWith('phone-') && !state.cacheStatus.has(id) && !cacheQueued.has(id)) {
       cacheQueued.add(id);
       cacheQueue.push(id);
     }
@@ -429,15 +441,17 @@ async function pumpCacheQueue() {
 
 function setQueue(list, index, context) {
   state.queue = list;
+  releasePhoneFiles();
   state.queueIndex = index;
   // 播放来源上下文('playlist' | 'store:<名>'):行高亮只作用于同上下文,
   // 否则库里播的歌会让歌单里同 id 的行也"亮着",看起来两处同时在播
-  state.queueContext = context || (state.storeView ? `store:${state.storeView.name}` : 'playlist');
+  state.queueContext = context || playbackContext();
   persistQueue();
   startCurrent(true);
 }
 
 function persistQueue() {
+  if (state.queue[0]?.phone) return;
   try {
     ls.set('queue', {
       playlistId: state.current?.id,
@@ -489,7 +503,7 @@ function startCurrent(autoplay = true) {
   updateMediaSession(t);
   if (npOpen) syncNowPlaying(true);
   if (!$('lyrics-panel').classList.contains('hidden') || ls.get('lyrics-open', false) || deskLyricsOn) loadLyrics(t);
-  ls.set('lastTrack', { playlistId: state.current?.id, trackId: t.id, position: 0, context: state.queueContext || 'playlist' });
+  if (!t.phone) ls.set('lastTrack', { playlistId: state.current?.id, trackId: t.id, position: 0, context: state.queueContext || 'playlist' });
   // 库限定流(?set=):本地 m4a 直取,免登录免在线解析
   audio.src = t.storeSrc || `/api/stream/${t.id}`;
   updateHeroPlayback();
@@ -503,6 +517,10 @@ function startCurrent(autoplay = true) {
       // with AbortError. That's a supersede, not a failure — don't fall back.
       if (err?.name === 'AbortError') return;
       if (state.queue[state.queueIndex] !== t) return;
+      if (t.phone) {
+        toast('无法播放该音频，请重新选择或更换文件格式', 'err');
+        return;
+      }
       if (t.storeSrc) {
         toast('本地音频无法播放，请检查文件是否完整或重新导入；无需登录汽水音乐', 'err');
         return;
@@ -534,11 +552,17 @@ function startCurrent(autoplay = true) {
           return;
         }
         $('p-title').textContent = `${t.name}(在线播放失败)`;
+        if (phoneApp) {
+          await loadMe();
+          if (state.queue[state.queueIndex] === t) primeInClient(t);
+          return;
+        }
         toast(`「${t.name}」在线播放失败,转为客户端缓存流程`, 'err');
         primeInClient(t);
       } else {
         $('p-title').textContent = `${t.name}(未缓存)`;
-        toast('这首歌还没有本地缓存 — 在汽水音乐里播放一次后再试', 'err');
+        if (phoneApp) openQrModal();
+        else toast('这首歌还没有本地缓存 — 在汽水音乐里播放一次后再试', 'err');
       }
     });
   }
@@ -581,7 +605,7 @@ function prefetchNext() {
   if (state.shuffle) next = Math.floor(Math.random() * state.queue.length);
   if (next >= state.queue.length) next = state.repeat === 'all' ? 0 : -1;
   const t = next >= 0 ? state.queue[next] : null;
-  if (!t) return;
+  if (!t || t.phone || (phoneApp && t.storeSrc)) return;
   const seq = ++prefetchSeq;
   const id = t.id;
   // stream head: served from the server's decrypt/store cache, then cached
@@ -591,7 +615,15 @@ function prefetchNext() {
   fetch(`/api/lyrics/${id}`).then(r => r.json()).catch(() => {});
   if (seq !== prefetchSeq) return; // superseded while in flight — nothing to do
 }
+audio.addEventListener('loadedmetadata', () => {
+  const track = state.queue[state.queueIndex];
+  if (!track?.phone || !Number.isFinite(audio.duration)) return;
+  track.duration = audio.duration * 1000;
+  const row = document.querySelector(`.track[data-id="${track.id}"] .dur`);
+  if (row) row.textContent = fmtTime(track.duration);
+});
 audio.onplaying = () => {
+  window.QsyyAndroid?.playbackStarted?.();
   $('p-play').innerHTML = ICONS.pause;
   setNpPlayIcon();
   decoratePlayingRow();
@@ -614,7 +646,7 @@ audio.ontimeupdate = () => {
     $('np-dur').textContent = fmtTime(audio.duration * 1000);
   }
   const track = state.queue[state.queueIndex];
-  if (track && Math.floor(audio.currentTime) % 5 === 0) {
+  if (track && !track.phone && Math.floor(audio.currentTime) % 5 === 0) {
     ls.set('lastTrack', { playlistId: state.current?.id, trackId: track.id, position: audio.currentTime, context: state.queueContext || 'playlist' });
   }
 };
@@ -1091,6 +1123,7 @@ async function loadLyrics(track) {
   $('lyrics-empty').textContent = '正在加载歌词…';
   $('lyrics-empty').classList.remove('hidden');
   $('lyrics-title').textContent = `${track.name} · 歌词`;
+  if (track.phone) { renderLyrics('本机音乐暂无歌词'); return; }
   pushDeskLyrics('loading');
   try {
     const data = await api(`/api/lyrics/${track.id}`);
@@ -1219,6 +1252,7 @@ function trackStoreName(t) {
 }
 
 async function download(t) {
+  if (t.phone) { toast('这首歌已在手机上'); return; }
   const fmt = state.fmt;
   toast(`开始下载:${t.name}`);
   try {
@@ -1315,7 +1349,7 @@ if ($('download-current')) $('download-current').onclick = async () => {
 if ($('download-all')) $('download-all').onclick = async () => {
   if (state.batchActive) { toast('批量下载进行中…'); return; }
   const list = visibleTracks().filter(t => state.cacheStatus.get(t.id)?.ready);
-  if (!list.length) { toast('当前列表还没有已缓存的歌(先在汽水里播放过才行)', 'err'); return; }
+  if (!list.length) { toast(phoneApp ? '当前列表没有已缓存的歌曲' : '当前列表还没有已缓存的歌(先在汽水里播放过才行)', 'err'); return; }
   state.batchActive = true;
   const fmt = state.fmt;
   toast(`批量下载 ${list.length} 首(${fmt === 'source' ? '源文件' : fmt.toUpperCase()})`, 'ok');
@@ -1475,7 +1509,7 @@ function updateFootHint() {
   // 缓存量小字已并入 GitHub 行(Issue #23),这里只更新它的悬停提示
   const meta = $('foot-meta');
   if (!meta) return;
-  const mode = state.onlineAvailable ? '未缓存直接在线播放' : '未缓存需在汽水播放或扫码解锁';
+  const mode = state.onlineAvailable ? '未缓存直接在线播放' : phoneApp ? '登录后可在线播放' : '未缓存需在汽水播放或扫码解锁';
   meta.title = footCacheText ? `${mode} · ${footCacheText}` : mode;
 }
 

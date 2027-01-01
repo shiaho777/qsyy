@@ -6,7 +6,7 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 
-test('standalone and native QR flows share throttling, cancellation and account validation', { timeout: 20000 }, async t => {
+for (const platform of ['linux', 'android']) test(platform + ' QR flows share throttling, cancellation and account validation', { timeout: 20000 }, async t => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'qsyy-login-'));
   const cache = path.join(home, '.cache', 'qsyy', 'qsyy');
   fs.mkdirSync(cache, { recursive: true });
@@ -50,7 +50,7 @@ test('standalone and native QR flows share throttling, cancellation and account 
   const child = spawn(process.execPath, ['--input-type=module', '-e', mock], {
     env: {
       ...process.env, HOME: home, USERPROFILE: home, QSYY_PORT: '0', QSYY_HOST: '127.0.0.1',
-      QSYY_COOKIES_DB: path.join(home, 'empty'), QSYY_LOG_DIR: home, XDG_CACHE_HOME: path.join(home, '.cache'), QSYY_PLATFORM: 'linux',
+      QSYY_COOKIES_DB: path.join(home, 'empty'), QSYY_LOG_DIR: home, XDG_CACHE_HOME: path.join(home, '.cache'), QSYY_HOME: home, QSYY_PLATFORM: platform,
     },
     stdio: ['ignore', 'pipe', 'inherit', 'ipc'],
   });
@@ -79,7 +79,20 @@ test('standalone and native QR flows share throttling, cancellation and account 
     token: poll.token, pollId: poll.pollId, httpStatus: 200, json: { data: { status } }, cookies: { sessionid },
   });
   assert.deepEqual((await request('playlists')).playlists, []);
+  if (platform === 'android') {
+    for (const [method, route] of [['POST', 'store/sync'], ['POST', 'open-client'], ['GET', 'monitor/1']]) {
+      const response = await fetch(base + '/api/' + route, { method });
+      assert.equal(response.status, 400);
+      assert.equal((await response.json()).ok, false);
+    }
+  }
   const web = await qr();
+  if (platform === 'android') {
+    const url = new URL(web.url);
+    assert.equal(url.origin + url.pathname, 'https://bff-pc.qishui.com/light/invoke/scan_login');
+    assert.equal(url.searchParams.get('computer_name'), 'qsyy Android');
+    assert.equal(url.searchParams.get('token'), web.token);
+  }
   assert.equal((await request('weblogin/poll?token=' + web.token)).status, 'need_verify');
   assert.ok((await spec(web.token)).skip.retryAfterMs > 0);
   const old = await spec((await qr()).token);
