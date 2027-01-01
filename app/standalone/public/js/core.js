@@ -3,6 +3,14 @@
 // 首帧淡入:boot 里首个 rAF 揭开,避免白屏硬切;下面还有超时兜底
 document.body.classList.add('booting');
 const $ = id => document.getElementById(id);
+const phoneApp = Boolean(window.QsyyAndroid);
+const phoneCover = phoneApp ? '/icons/icon-192.png' : '';
+
+function playbackContext(cur = state.current) {
+  if (cur?.phone) return 'phone';
+  return cur?.kind === 'store' ? `store:${cur.storeName}` : 'playlist';
+}
+
 const ls = {
   // storage keys renamed soda-app-* → qsyy-*; fall back to the old key once,
   // copying it over so existing settings (queue, volume, quality) survive.

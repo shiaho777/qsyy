@@ -24,6 +24,8 @@
   <aside class="sidebar">
     <div class="brand"><img src="/icons/favicon.svg" alt=""><div><div class="b-name">qsyy</div><div class="b-tag">汽水收藏播放器</div></div></div>
     <div id="user" class="user"></div>
+    <button id="phone-files" class="hidden btn ghost" type="button">打开本机音乐</button>
+    <input id="phone-audio" type="file" accept="audio/*" multiple hidden>
     <div class="nav-caption">我的歌单 <button id="refresh" class="cap-btn" type="button" title="重新拉取汽水歌单,本地排序恢复官方顺序">同步</button><button id="export-btn" class="cap-btn" type="button" title="导出歌单为 ZIP 包">导出</button></div>
     <nav id="playlists" class="playlists"></nav>
     <div class="nav-caption">我的缓存 <button id="store-add-btn" class="cap-btn" type="button" title="新建、导入或同步" aria-label="添加缓存库">＋</button></div>
@@ -54,6 +56,14 @@
   </aside>
 
   <main class="main">
+    <section id="phone-start" class="hidden">
+      <img src="/icons/favicon.svg" alt="">
+      <h1>用 qsyy 听歌</h1>
+      <p id="phone-intro">登录后就能听汽水歌单，也可以直接播放手机里的音乐。</p>
+      <button id="phone-login" class="btn primary" type="button">登录汽水音乐</button>
+      <button id="phone-play" class="btn ghost" type="button">打开本机音乐</button>
+      <button id="phone-import" type="button">导入歌单包或缓存备份</button>
+    </section>
     <div id="hero" class="hero"></div>
     <div class="toolbar">
       <div class="search-wrap">
@@ -260,14 +270,18 @@
 
   <div id="qr-modal" class="modal hidden" aria-hidden="true">
     <div class="modal-card">
-      <div class="modal-title">扫码登录</div>
+      <div class="modal-title" id="qr-title">扫码登录</div>
       <div class="modal-sub" id="qr-hint">请用汽水音乐 App 扫这个码，并在手机上确认。</div>
       <div class="qr-section">
         <img id="qr-image" alt="登录二维码" hidden>
         <div id="qr-status" class="modal-sub" role="status"></div>
         <a id="qr-verify" class="mini-btn" target="_blank" rel="noopener noreferrer" hidden>打开汽水音乐验证页</a>
         <button id="qr-refresh" class="mini-btn" type="button">换一张码</button>
-        <button id="qr-soda-folder" class="mini-btn" type="button" hidden>授权汽水数据目录</button>
+        <div id="phone-qr" class="hidden">
+          <button id="phone-authorize" class="btn primary" type="button" disabled>用本机汽水音乐确认</button>
+          <button id="phone-save" class="btn ghost" type="button" disabled>暂存二维码到相册</button>
+          <div id="phone-guide" class="modal-sub" role="status"></div>
+        </div>
       </div>
       <div class="modal-actions">
         <button id="qr-close" class="btn ghost" type="button">关闭</button>

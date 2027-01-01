@@ -57,7 +57,7 @@ async function loadStores() {
         </div>
         <button class="st-more" type="button" data-i="${i}" aria-label="「${esc(s.name)}」的操作" title="库操作">⋯</button>
       </div>`;
-    }).join('') || '<div class="store-empty">还没有缓存库。点右上角 ＋ 新建、导入或同步。</div>';
+    }).join('') || `<div class="store-empty">还没有缓存库。点右上角 ＋ ${phoneApp ? '新建或导入' : '新建、导入或同步'}。</div>`;
     $('stores').querySelectorAll('.st-more').forEach(btn => {
       btn.onclick = e => {
         e.stopPropagation();
@@ -71,7 +71,10 @@ async function loadStores() {
   } catch (_) {}
 }
 
-function setMainMode() {
+function setMainMode(mode) {
+  document.body.classList.remove('phone-welcome');
+  document.body.classList.toggle('phone-local', mode === 'phone');
+  $('phone-start').classList.add('hidden');
   document.querySelector('.toolbar')?.classList.remove('hidden');
   $('list-head')?.classList.remove('hidden');
   $('sentinel')?.classList.remove('hidden');
@@ -109,7 +112,7 @@ function storeTrackAsPlaylist(t, setName) {
     qualities: t.quality ? [t.quality] : [],
     lyric: false,
     preview: Boolean(t.preview),
-    coverLocal: t.hasCover ? `/api/store/track-cover?set=${set}&id=${t.id}` : '',
+    coverLocal: t.hasCover ? `/api/store/track-cover?set=${set}&id=${t.id}` : phoneCover,
     storeSrc: t.complete ? `/api/stream/${t.id}?set=${set}` : '',
   };
 }
@@ -230,7 +233,7 @@ async function openStoreView(name) {
     storeName: name,
     title: set.name,
     cover: null,
-    coverUrl: set.cover ? storeCoverUrl(name) : '',
+    coverUrl: set.cover ? storeCoverUrl(name) : phoneCover,
     count: tracks.length,
     tracks,
     cursor: '',
@@ -240,6 +243,7 @@ async function openStoreView(name) {
     order: null,
     storeMeta: set,
   };
+  releasePhoneFiles();
   setSearchPlaceholder();
   renderHero();
   updateHeroSub();
@@ -315,3 +319,41 @@ async function startSync() {
   } catch (e) { toast('同步失败:' + e.message, 'err'); }
 }
 
+const phoneSources = new Set();
+function releasePhoneFiles() {
+  if (!phoneSources.size) return;
+  const retained = new Set([...state.queue, ...(state.current?.tracks || [])].map(t => t.storeSrc));
+  for (const url of phoneSources) {
+    if (retained.has(url)) continue;
+    URL.revokeObjectURL(url);
+    phoneSources.delete(url);
+  }
+}
+
+function openPhoneFiles(files) {
+  const list = Array.from(files).filter(file => file.size && (file.type.startsWith('audio/') || /\.(m4a|aac|flac|mp3|opus|ogg|wav)$/i.test(file.name)));
+  if (!list.length) { toast('请选择手机里的音频文件', 'err'); return; }
+  ensureGraph();
+  const tracks = list.map((file, index) => ({
+    id: 'phone-' + index, phone: true, name: file.name.replace(/\.[^.]+$/, ''),
+    artists: ['本机音乐'], album: '', duration: 0,
+    coverLocal: phoneCover, storeSrc: URL.createObjectURL(file),
+  }));
+  for (const track of tracks) phoneSources.add(track.storeSrc);
+  state.storeView = null;
+  state.filtered = null;
+  $('search').value = '';
+  state.current = {
+    id: 'phone', phone: true, title: '本机音乐', tracks, coverUrl: tracks[0].coverLocal,
+    count: tracks.length, hasMore: false, rendered: 0,
+  };
+  document.querySelectorAll('.pl-item.active').forEach(el => el.classList.remove('active'));
+  setMainMode('phone');
+  setSearchPlaceholder();
+  $('sort-select').value = 'default';
+  $('sentinel').textContent = '仅播放所选文件，不会上传';
+  document.querySelector('.main').scrollTop = 0;
+  renderHero();
+  appendRows(tracks, 0);
+  setQueue(tracks.slice(), 0);
+}

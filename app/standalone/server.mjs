@@ -14,7 +14,7 @@ import { EventEmitter } from 'node:events';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import {
-  CLIENT_DATA, OS_CACHE_ROOT, resolveClientCookiesPath, probeAndroidSoda, isAndroid,
+  CLIENT_DATA, OS_CACHE_ROOT, resolveClientCookiesPath, isAndroid,
   openFolder, openClient,
   findPortHolderPid, nodeChildLaunch, isMac,
 } from './platform.mjs';
@@ -1323,7 +1323,7 @@ async function createQrLogin() {
     token: data.token,
     passportUrl: data.qrcode_index_url || data.web_url || '',
     os: isMac ? 'Mac' : 'Windows',
-    computerName: scanLoginComputerName(os.hostname()),
+    computerName: isAndroid ? 'qsyy Android' : scanLoginComputerName(os.hostname()),
   });
   return {
     token: data.token,
@@ -2244,6 +2244,10 @@ const serverHandler = async (request, response) => {
       return;
     }
     if (route === 'GET /api/playlists') {
+      if (isAndroid && !(await sessions.resolve()).source) {
+        sendJson(response, 200, { playlists: [] });
+        return;
+      }
       // `fresh=1` (同步收藏按钮) forces a real fetch; plain loads serve the
       // 90s cache (auto-sync keeps it fresh on its own 5-min cadence)
       const fresh = url.searchParams.has('fresh');
@@ -2378,7 +2382,6 @@ const serverHandler = async (request, response) => {
         clientSession: session.source === 'client',
         unavailable: !session.source && Boolean(session.result),
         savedAt: webSession?.savedAt || 0,
-        soda: isAndroid ? probeAndroidSoda() : undefined,
       });
       return;
     }
@@ -2591,6 +2594,10 @@ const serverHandler = async (request, response) => {
       }
       ensureOnlineCached(id, true).catch(() => {});
       sendJson(response, 200, { ok: true });
+      return;
+    }
+    if (isAndroid && (route === 'POST /api/store/sync' || route === 'POST /api/open-client' || route.startsWith('GET /api/monitor/'))) {
+      sendJson(response, 400, { ok: false, ready: false, error: '请登录汽水音乐，或导入含音频的歌单包' });
       return;
     }
     if (route === 'POST /api/store/sync') {

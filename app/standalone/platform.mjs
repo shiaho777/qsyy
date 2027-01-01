@@ -14,60 +14,9 @@ import { execFileSync } from 'node:child_process';
 export const PLATFORM = process.env.QSYY_PLATFORM || process.platform; // 'darwin' | 'win32' | 'linux' | 'android'
 export const isAndroid = PLATFORM === 'android';
 
-// The Android APK embeds this server. The phone may have 汽水 installed
-// (com.luna.music), but that app's login and cache live in another app's
-// sandbox. We probe shared storage; when the OS blocks it, login falls
-// back to scanning with 汽水.
-export const ANDROID_SODA_PACKAGE = 'com.luna.music';
-
 export function androidImportedCookiesPath(home = process.env.QSYY_HOME || os.homedir()) {
   return path.join(home, 'soda-import', 'Cookies');
 }
-
-export function pickAndroidCookiesPath({ imported = '', probedCookies = '' } = {}) {
-  return imported || probedCookies || '';
-}
-
-export function androidSodaDataCandidates(storageRoots = ['/storage/emulated/0', '/sdcard', process.env.EXTERNAL_STORAGE].filter(Boolean)) {
-  const seen = new Set();
-  const out = [];
-  for (const root of storageRoots) {
-    if (!root) continue;
-    const base = path.join(root, 'Android', 'data', ANDROID_SODA_PACKAGE);
-    if (seen.has(base)) continue;
-    seen.add(base);
-    out.push(base);
-  }
-  return out;
-}
-
-export function probeAndroidSoda(filesystem = fs, storageRoots, home) {
-  let imported = false;
-  try { imported = filesystem.existsSync(androidImportedCookiesPath(home)); } catch (_) { imported = false; }
-  for (const base of androidSodaDataCandidates(storageRoots)) {
-    let exists = false;
-    try { exists = filesystem.existsSync(base); } catch (_) { exists = false; }
-    if (!exists) continue;
-    try {
-      filesystem.readdirSync(base);
-      return { found: true, readable: true, path: base, imported };
-    } catch (_) {
-      return { found: true, readable: false, path: base, imported };
-    }
-  }
-  return { found: false, readable: false, path: '', imported };
-}
-
-export const MOBILE_CLIENT_NOTES = {
-  android: {
-    localCache: 'other-app-sandbox',
-    onlinePlayback: 'web-session',
-  },
-  ios: {
-    localCache: 'unavailable-outside-desktop',
-    onlinePlayback: 'supported',
-  },
-};
 
 const HOME = os.homedir();
 
@@ -119,28 +68,9 @@ export const NATIVE_LIBS = (() => {
 
 // Cache / data roots of the desktop client.
 function androidClientData() {
-  const imported = (() => {
-    try {
-      const candidate = androidImportedCookiesPath();
-      return fs.existsSync(candidate) ? candidate : '';
-    } catch (_) { return ''; }
-  })();
-  const hit = probeAndroidSoda();
-  const probedCookies = hit.path ? [
-    path.join(hit.path, 'Cookies'),
-    path.join(hit.path, 'files', 'Cookies'),
-    path.join(hit.path, 'app_webview', 'Default', 'Cookies'),
-  ].find(candidate => {
-    try { return fs.existsSync(candidate); } catch (_) { return false; }
-  }) || '' : '';
-  const cookies = pickAndroidCookiesPath({ imported, probedCookies });
-  return {
-    data: hit.readable ? hit.path : '',
-    cache: hit.readable ? hit.path : '',
-    cookies,
-    cookiesKind: cookies ? 'sqlite-plain' : 'none',
-    imported: Boolean(imported),
-  };
+  const file = androidImportedCookiesPath();
+  const cookies = fs.existsSync(file) ? file : '';
+  return { data: '', cache: '', cookies, cookiesKind: cookies ? 'sqlite-plain' : 'none' };
 }
 
 export const CLIENT_DATA = (() => {

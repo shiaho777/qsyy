@@ -38,7 +38,7 @@ function rerenderRows(extraIds) {
 // 顺序持久化:自定义/随机记 ids(必须),其余只记模式(新歌加入后重排自动纳入)
 function persistOrder() {
   const cur = state.current;
-  if (!cur) return;
+  if (!cur || cur.phone) return;
   const o = cur.order;
   if (!o) { ls.set('order-' + cur.id, null); return; }
   ls.set('order-' + cur.id, (o.mode === 'custom' || o.mode === 'random') ? { mode: o.mode, ids: o.ids } : { mode: o.mode });
@@ -132,14 +132,14 @@ function rowEl(t, i) {
     <div class="name"><span class="t-name">${esc(t.name)}</span>${t.vip ? '<span class="badge vip">VIP</span>' : ''}${qualityTags}<span class="badge preview" style="display:none">试听</span></div>
     <div class="artist">${esc(t.artists.join(' / '))}</div>
     <div class="album">${esc(t.album)}</div>
-    <div class="dur">${fmtTime(t.duration)}</div>
+    <div class="dur">${t.phone && !t.duration ? '—' : fmtTime(t.duration)}</div>
     <div class="cell-cache"><svg class="ring" viewBox="0 0 24 24"><g transform="rotate(-90 12 12)"><circle class="ring-bg" cx="12" cy="12" r="8.5"/><circle class="ring-fill" cx="12" cy="12" r="8.5"/></g><path class="ring-check" d="M7.9 12.3l3 3 5.2-5.6"/></svg></div>`;
   el.querySelector('.hovp').onclick = e => { e.stopPropagation(); playOrPrime(t); };
   el.onclick = () => playOrPrime(t);
   el.onmouseenter = () => requestCacheStatus([t.id]);
   // 行尾缓存环:点击弹 清理/重加载 菜单
   const cacheCell = el.querySelector('.cell-cache');
-  if (cacheCell) {
+  if (cacheCell && !t.phone) {
     cacheCell.title = '缓存操作:清理 / 重加载';
     cacheCell.onclick = e => { e.stopPropagation(); openCacheMenu(t, cacheCell); };
   }
@@ -182,6 +182,11 @@ function playOrPrime(t) {
 }
 
 function primeInClient(t) {
+  if (phoneApp) {
+    if (state.onlineAvailable) toast('暂时无法在线播放，请稍后重试或导入完整音频', 'err');
+    else openQrModal();
+    return;
+  }
   toast(`「${t.name}」还没有本地缓存,正在打开汽水音乐…`);
   fetch('/api/open-client', { method: 'POST' }).catch(() => {});
   toast(`请在汽水音乐里播放「${t.name}」,这里会自动检测到缓存`, 'ok');
