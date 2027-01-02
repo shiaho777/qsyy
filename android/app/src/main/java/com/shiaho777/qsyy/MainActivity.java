@@ -279,9 +279,9 @@ public class MainActivity extends AppCompatActivity {
 
         @JavascriptInterface
         public boolean openMusicApp() {
-            Intent intent = activity.getPackageManager().getLaunchIntentForPackage("com.luna.music");
-            if (intent == null) return false;
             try {
+                Intent intent = activity.getPackageManager().getLaunchIntentForPackage("com.luna.music");
+                if (intent == null) return false;
                 activity.startActivity(intent);
                 return true;
             } catch (ActivityNotFoundException | SecurityException error) {

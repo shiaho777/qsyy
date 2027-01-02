@@ -22,16 +22,35 @@ let qrPoll = null;
 let qrToken = '';
 let qrGeneration = 0;
 let qrLoginUrl = '';
+let qrPaused = false;
+let qrVerifying = false;
+let qrRetryAt = 0;
+let qrRetryTimer = null;
+let qrExpires = null;
+let qrQuerying = '';
 function phoneQrReady(ready) {
   $('phone-authorize').disabled = !ready;
   $('phone-save').disabled = !ready;
 }
 function openPhoneLogin() {
   if (!qrToken || !qrLoginUrl) return;
-  const opened = window.QsyyAndroid.openLogin(qrLoginUrl);
-  $('phone-guide').textContent = opened
-    ? '确认后返回 qsyy。若没有出现确认页，可尝试从相册识别二维码。'
-    : '未能直达确认页。请检查汽水音乐是否已安装，或暂存后用扫一扫从相册识别。';
+  const guide = $('phone-guide');
+  try {
+    if (window.QsyyAndroid.openLogin(qrLoginUrl)) {
+      qrVerifying = true;
+      guide.textContent = '确认后返回 qsyy。若没有出现确认页，可暂存二维码后从相册识别。';
+      return;
+    }
+  } catch {}
+  try {
+    if (window.QsyyAndroid.openMusicApp()) {
+      qrVerifying = true;
+      guide.textContent = '已尝试打开汽水音乐首页。若没有确认页，请点「暂存二维码到相册」，再用汽水扫一扫选图。';
+      return;
+    }
+  } catch {}
+  guide.textContent = '无法打开汽水音乐，请检查是否已安装并允许应用跳转。也可以用另一部手机扫码。';
+  toast('无法打开汽水音乐，请检查安装和跳转权限', 'err');
 }
 function savePhoneQr() {
   const image = $('qr-image');
@@ -44,11 +63,45 @@ function savePhoneQr() {
     return;
   }
   $('phone-guide').textContent = '二维码已暂存。请在汽水音乐的扫一扫中选择相册里的二维码，确认后返回。';
-  if (!window.QsyyAndroid.openMusicApp()) $('phone-guide').textContent = '二维码已暂存。未能打开汽水音乐，请确认已安装，或用另一部手机扫码。';
+  qrVerifying = true;
+  try {
+    if (window.QsyyAndroid.openMusicApp()) return;
+  } catch {}
+  $('phone-guide').textContent = '二维码已暂存。请手动打开汽水音乐，或用另一部手机扫码。';
+}
+function qrCountdown(button, label, until) {
+  const generation = qrGeneration;
+  const tick = () => {
+    if (generation !== qrGeneration) return;
+    const seconds = Math.max(0, Math.ceil((until - Date.now()) / 1000));
+    button.disabled = seconds > 0;
+    button.textContent = seconds ? label + '（' + seconds + ' 秒）' : label;
+    qrRetryTimer = seconds ? setTimeout(tick, 1000) : null;
+  };
+  tick();
+}
+function resumeQr() {
+  if (!qrToken) return;
+  qrVerifying = false;
+  qrPaused = false;
+  clearTimeout(qrRetryTimer);
+  $('qr-retry').hidden = true;
+  clearTimeout(qrPoll);
+  const token = qrToken;
+  const remaining = qrRetryAt - Date.now();
+  if (remaining > 0) {
+    $('qr-status').textContent = Math.ceil(remaining / 1000) + ' 秒后继续查询登录结果';
+    qrPoll = setTimeout(() => pollQr(token), remaining);
+  } else {
+    pollQr(token);
+  }
 }
 window.qsyyResumeLogin = () => {
-  if (qrToken && phoneApp) pollQr(qrToken);
+  if (qrToken && phoneApp && (!qrPaused || qrVerifying)) resumeQr();
 };
+window.addEventListener('focus', () => {
+  if (!phoneApp && qrVerifying) resumeQr();
+});
 function cancelQr(token) {
   if (!token) return;
   fetch('/api/weblogin/cancel', {
@@ -58,6 +111,19 @@ function cancelQr(token) {
 function stopQrPoll() {
   qrGeneration++;
   clearTimeout(qrPoll);
+  clearTimeout(qrExpires);
+  clearTimeout(qrRetryTimer);
+  qrRetryTimer = null;
+  qrPaused = qrVerifying = false;
+  $('qr-refresh').disabled = false;
+  $('qr-refresh').textContent = '换一张码';
+  qrRetryAt = 0;
+  qrQuerying = '';
+  $('qr-retry').hidden = true;
+  $('qr-verify').hidden = true;
+  $('qr-verify').removeAttribute('href');
+  $('qr-image').hidden = true;
+  $('qr-image').removeAttribute('src');
   const token = qrToken;
   qrToken = '';
   qrLoginUrl = '';
@@ -81,7 +147,7 @@ async function onQrSuccess() {
   toast('登录成功', 'ok');
   closeQrModal();
   await loadMe();
-  await loadPlaylists(true, true).catch(() => {});
+  await loadPlaylists(true, true).catch(() => toast('已登录，歌单加载失败，请点「同步」重试', 'err'));
 }
 function schedulePoll(token, delay) {
   if (!token || token !== qrToken) return;
@@ -91,6 +157,11 @@ function schedulePoll(token, delay) {
 
 function applyQrPollView(r, token) {
   if (!token || token !== qrToken) return;
+  clearTimeout(qrPoll);
+  clearTimeout(qrRetryTimer);
+  qrPaused = Boolean(r?.paused);
+  qrRetryAt = Date.now() + (r?.retryAfterMs || 0);
+  $('qr-retry').hidden = !qrPaused;
   $('qr-status').textContent = r?.message || '暂时无法查询登录状态';
   const verify = $('qr-verify');
   verify.hidden = !r?.verifyUrl;
@@ -98,11 +169,17 @@ function applyQrPollView(r, token) {
   else verify.removeAttribute('href');
   if (r?.status === 'success') return onQrSuccess();
   if (r?.status === 'expired') return stopQrPoll();
+  if (qrPaused) {
+    if (!r.verifyUrl) $('qr-status').textContent += '。已暂停自动重试，请稍后继续查询。';
+    qrCountdown($('qr-retry'), '继续查询', qrRetryAt);
+    return;
+  }
   schedulePoll(token, r?.retryAfterMs);
 }
 
 async function pollQr(token) {
-  if (!token || token !== qrToken) return;
+  if (!token || token !== qrToken || qrPaused || qrQuerying === token) return;
+  qrQuerying = token;
   try {
     if (window.QsyyAndroid?.pollPassport) {
       window.QsyyAndroid.pollPassport(token);
@@ -115,15 +192,15 @@ async function pollQr(token) {
     applyQrPollView(view, token);
   } catch {
     applyQrPollView({ message: '暂时无法查询登录状态，稍后自动重试', retryAfterMs: 5000 }, token);
+  } finally {
+    if (qrQuerying === token) qrQuerying = '';
   }
 }
 async function startQr() {
   stopQrPoll();
   const generation = qrGeneration;
-  $('qr-verify').hidden = true;
-  $('qr-verify').removeAttribute('href');
+  $('qr-refresh').disabled = true;
   if ($('qr-status')) $('qr-status').textContent = '正在获取二维码…';
-  if ($('qr-image')) { $('qr-image').hidden = true; $('qr-image').removeAttribute('src'); }
   if (phoneApp) {
     $('phone-qr').classList.remove('hidden');
     $('qr-title').textContent = '登录汽水音乐';
@@ -134,10 +211,16 @@ async function startQr() {
     const r = await (await fetch('/api/weblogin/qr')).json();
     if (generation !== qrGeneration) return cancelQr(r?.token);
     if (!r?.ok) {
-      $('qr-status').textContent = phoneApp ? '无法获取登录码，请联网后点「换一张码」。离线可听本机音乐。' : r?.error || '二维码获取失败';
+      $('qr-status').textContent = r?.error || '二维码获取失败，请检查网络后重试';
+      if (r?.retryAfterMs > 0) {
+        qrCountdown($('qr-refresh'), '换一张码', Date.now() + r.retryAfterMs);
+      }
       return;
     }
     qrToken = r.token || '';
+    qrExpires = setTimeout(() => {
+      if (generation === qrGeneration && qrToken) applyQrPollView({ status: 'expired', message: '登录码已过期，请换一张码' }, qrToken);
+    }, r.expiresInMs || 600000);
     qrLoginUrl = r.url || '';
     if (phoneApp) $('qr-image').onload = () => phoneQrReady(Boolean(qrToken && qrLoginUrl));
     const src = qrImageSrc(r.qrcode, r.url);
@@ -149,6 +232,8 @@ async function startQr() {
     if (qrToken) pollQr(qrToken);
   } catch {
     if (generation === qrGeneration) $('qr-status').textContent = '二维码获取失败，请稍后重试';
+  } finally {
+    if (generation === qrGeneration && !qrRetryTimer) $('qr-refresh').disabled = false;
   }
 }
 function openQrModal() {

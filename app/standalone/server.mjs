@@ -20,7 +20,7 @@ import {
 } from './platform.mjs';
 import {
   classifyQrPoll, collectCookies, cookieHeader, followRedirects, officialVerifyUrl,
-  reservePoll, finishPoll, qrScanHint, qrPollDetail,
+  reservePoll, finishPoll, qrScanHint, qrPollDetail, retryDelay, QR_RATE_LIMIT_COOLDOWN_MS,
   shouldFallbackToGet, checkQrconnectGetUrl, serializeQrPending, restoreQrPending,
   pickWebSessionCookies, QR_PENDING_TTL_MS, mergeCookiePayload, shouldCommitQrSession,
   scanLoginUrl, scanLoginComputerName,
@@ -1100,7 +1100,13 @@ async function saveWebSession(cookieMap, active = () => true) {
   if (!hasProfile(result)) return false;
   const next = { cookie, savedAt: Date.now(), preferred: true };
   fs.mkdirSync(DECRYPT_DIR, { recursive: true });
-  fs.writeFileSync(WEB_SESSION_FILE, JSON.stringify(next), { mode: 0o600 });
+  const temp = WEB_SESSION_FILE + '.tmp';
+  try {
+    fs.writeFileSync(temp, JSON.stringify(next), { mode: 0o600 });
+    fs.renameSync(temp, WEB_SESSION_FILE);
+  } finally {
+    fs.rmSync(temp, { force: true });
+  }
   webSession = next;
   sessions.acceptWeb(cookie, result);
   return true;
@@ -1236,6 +1242,16 @@ function pendingQr(token) {
   persistQrState();
 }
 
+let completedQr = null;
+let qrRateLimitUntil = 0;
+
+function finishedQrView(token) {
+  if (completedQr?.token === token && token && completedQr.session === webSession && Date.now() < completedQr.until) {
+    return { status: 'success', message: '登录成功' };
+  }
+  return expiredQr;
+}
+
 function currentQrView(pending) {
   const wait = Math.max(0, pending.cooldownUntil - Date.now());
   return { ...pending.lastResult, retryAfterMs: wait };
@@ -1249,9 +1265,14 @@ async function validateConfirmedQr(token, pending, pollId) {
     const saved = await saveWebSession(pending.confirmed, active);
     if (!active()) return expiredQr;
     if (saved) {
+      const receipt = { token, session: webSession, until: Date.now() + 90000 };
+      completedQr = receipt;
+      setTimeout(() => {
+        if (completedQr === receipt) completedQr = null;
+      }, 90000).unref();
       qrPending.delete(token);
       persistQrState();
-      return { status: 'success', message: '登录成功' };
+      return finishedQrView(token);
     }
     if (saved === null) message = '手机已确认，暂时无法验证账号';
     else pending.confirmed = null;
@@ -1265,7 +1286,7 @@ async function validateConfirmedQr(token, pending, pollId) {
 
 async function applyQrPollPayload(token, result, pollId) {
   const pending = pendingQr(token);
-  if (!pending) return expiredQr;
+  if (!pending) return finishedQrView(token);
   if (!pending.busyUntil || pending.pollId !== pollId || pending.applying === pollId) return currentQrView(pending);
   pending.applying = pollId;
   const active = () => pendingQr(token) === pending && pending.pollId === pollId;
@@ -1277,7 +1298,9 @@ async function applyQrPollPayload(token, result, pollId) {
     hasVerification: Boolean(classified.verifyUrl), hasRedirect: Boolean(classified.redirect),
     hasSession: Boolean(pickWebSessionCookies(jar)),
   };
-  if (pending.lastResult?.detail?.classified !== classified.status || classified.status === 'confirmed') {
+  const last = pending.lastResult?.detail;
+  if (last?.classified !== classified.status || last?.httpStatus !== detail.httpStatus ||
+      last?.errorCode !== detail.errorCode || classified.status === 'confirmed') {
     logger('login-qr', diagnostic);
   }
   if (classified.status === 'confirmed') {
@@ -1293,6 +1316,7 @@ async function applyQrPollPayload(token, result, pollId) {
   }
   pending.cookies = jar;
   const view = finishPoll(pending, classified, result.retryAfter);
+  if (classified.status === 'rate_limited') qrRateLimitUntil = Math.max(qrRateLimitUntil, pending.cooldownUntil);
   view.detail = detail;
   if (view.status === 'expired') qrPending.delete(token);
   persistQrState();
@@ -1307,7 +1331,11 @@ async function createQrLogin() {
   });
   const result = await passportHttp('GET', `${API_BASE}/passport/web/get_qrcode/?${search}`, { cookies: {} });
   const data = result.json?.data || {};
-  if (!data.token) throw new Error(result.json?.message || `get_qrcode failed (${result.status})`);
+  if (result.status === 429) {
+    qrRateLimitUntil = Date.now() + Math.max(QR_RATE_LIMIT_COOLDOWN_MS, retryDelay(result.retryAfter));
+    return null;
+  }
+  if (!data.token || result.status >= 400) throw new Error('无法获取汽水登录码，请检查网络后重试');
   qrPending.set(data.token, {
     cookies: result.cookies, ...device,
     lastCheck: 0, cooldownUntil: 0,
@@ -1328,6 +1356,7 @@ async function createQrLogin() {
   return {
     token: data.token,
     qrcode: qrSvgDataUrl(scanUrl),
+    expiresInMs: QR_PENDING_TTL_MS,
     url: scanUrl,
     hint: qrScanHint(data),
   };
@@ -1335,13 +1364,15 @@ async function createQrLogin() {
 
 async function pollQrLogin(token, { peek = false } = {}) {
   const pending = pendingQr(token);
-  if (!pending) return expiredQr;
+  if (!pending) return finishedQrView(token);
   if (peek || !reservePoll(pending)) return currentQrView(pending);
   if (pending.confirmed) return validateConfirmedQr(token, pending, pending.pollId);
   const spec = qrPollSpec(token);
   let result = await passportHttp('POST', spec.postUrl, { cookies: pending.cookies, body: spec.body });
   if (shouldFallbackToGet(result) && pendingQr(token) === pending) {
-    result = await passportHttp('GET', spec.getUrl, { cookies: pending.cookies });
+    const cookies = { ...pending.cookies, ...result.cookies };
+    result = await passportHttp('GET', spec.getUrl, { cookies });
+    result.cookies = { ...cookies, ...result.cookies };
   }
   return applyQrPollPayload(token, result, spec.pollId);
 }
@@ -2392,6 +2423,7 @@ const serverHandler = async (request, response) => {
         return;
       }
       webSession = null;
+      completedQr = null;
       qrPending.clear();
       persistQrState();
       cookieCache = null;
@@ -2400,12 +2432,20 @@ const serverHandler = async (request, response) => {
       return;
     }
     if (route === 'GET /api/weblogin/qr') {
-      try { sendJson(response, 200, { ok: true, ...(await createQrLogin()) }); }
-      catch (error) { sendJson(response, 500, { ok: false, error: error.message }); }
+      try {
+        const qr = Date.now() < qrRateLimitUntil ? null : await createQrLogin();
+        if (qr) sendJson(response, 200, { ok: true, ...qr });
+        else {
+          const retryAfterMs = Math.max(0, qrRateLimitUntil - Date.now());
+          response.setHeader('Retry-After', Math.ceil(retryAfterMs / 1000));
+          sendJson(response, 429, { ok: false, error: '汽水登录请求被限流（HTTP 429），请稍后再试', retryAfterMs });
+        }
+      } catch { sendJson(response, 502, { ok: false, error: '无法获取汽水登录码，请检查网络后重试' }); }
       return;
     }
     if (route === 'POST /api/weblogin/cancel') {
       const { token } = await readBody(request);
+      if (completedQr?.token === token) completedQr = null;
       if (qrPending.delete(token)) persistQrState();
       sendJson(response, 200, { ok: true });
       return;
@@ -2414,7 +2454,7 @@ const serverHandler = async (request, response) => {
       const token = url.searchParams.get('token') || '';
       const pending = pendingQr(token);
       if (!pending || !reservePoll(pending)) {
-        sendJson(response, 200, { ok: true, skip: pending ? currentQrView(pending) : expiredQr });
+        sendJson(response, 200, { ok: true, skip: pending ? currentQrView(pending) : finishedQrView(token) });
         return;
       }
       if (pending.confirmed) {

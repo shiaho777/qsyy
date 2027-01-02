@@ -144,6 +144,9 @@ setInterval(loadStats, 10 * 60 * 1000);
   if (qrModal) qrModal.addEventListener('click', e => { if (e.target === qrModal) closeQrModal(); });
   if ($('qr-close')) $('qr-close').onclick = closeQrModal;
   if ($('qr-refresh')) $('qr-refresh').onclick = startQr;
+  $('qr-retry').onclick = resumeQr;
+  $('qr-verify').onclick = () => { qrVerifying = true; };
+  if (phoneApp) $('qr-verify').target = '_self';
   if (phoneApp) {
     window.qsyyBack = () => {
       if (qrModal.classList.contains('open')) closeQrModal();

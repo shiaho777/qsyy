@@ -15,7 +15,8 @@ for (const platform of ['linux', 'android']) test(platform + ' QR flows share th
     import https from 'node:https';
     import { EventEmitter } from 'node:events';
     let next = 0;
-    let temporaryFailure = true;
+    let temporaryFailure = !process.env.RESTART;
+    let attempts = 0;
     let time = Date.now();
     Date.now = () => time;
     process.on('message', () => { time += 6000; process.send('advanced'); });
@@ -29,8 +30,28 @@ for (const platform of ['linux', 'android']) test(platform + ' QR flows share th
         res.headers = {};
         res.statusCode = 200;
         let json;
-        if (route.endsWith('/get_qrcode/')) json = { data: { token: 'mock' + ++next } };
-        else if (route.endsWith('/check_qrconnect/')) json = { data: { error_code: 2046 } };
+        if (route.endsWith('/get_qrcode/') && next === 0) {
+          next++;
+          res.statusCode = 429;
+          res.headers['retry-after'] = '6';
+          json = {};
+        }
+        else if (route.endsWith('/get_qrcode/')) json = { data: { token: 'mock' + ++next } };
+        else if (route.endsWith('/check_qrconnect/')) {
+          attempts++;
+          if (attempts === 1) json = { data: { error_code: 2046 } };
+          else if (attempts === 2) {
+            res.headers['set-cookie'] = ['handoff=initial; Path=/'];
+            json = null;
+          }
+          else if (attempts === 3 && options.method === 'GET' && options.headers.cookie === 'handoff=initial') {
+            json = { data: { status: '1' } };
+          }
+          else {
+            res.headers['set-cookie'] = ['sessionid=fixture; Path=/; HttpOnly'];
+            json = { data: { status: '3' } };
+          }
+        }
         else if (route.endsWith('/me') && valid && temporaryFailure) {
           temporaryFailure = false;
           res.statusCode = 503;
@@ -47,33 +68,45 @@ for (const platform of ['linux', 'android']) test(platform + ' QR flows share th
     };
     await import('./app/standalone/server.mjs');
   `;
-  const child = spawn(process.execPath, ['--input-type=module', '-e', mock], {
-    env: {
-      ...process.env, HOME: home, USERPROFILE: home, QSYY_PORT: '0', QSYY_HOST: '127.0.0.1',
-      QSYY_COOKIES_DB: path.join(home, 'empty'), QSYY_LOG_DIR: home, XDG_CACHE_HOME: path.join(home, '.cache'), QSYY_HOME: home, QSYY_PLATFORM: platform,
-    },
-    stdio: ['ignore', 'pipe', 'inherit', 'ipc'],
-  });
+  let child, base;
+  async function stop() {
+    if (!child || child.exitCode !== null || child.signalCode) return;
+    const exit = once(child, 'exit');
+    child.kill();
+    await exit;
+  }
   t.after(async () => {
-    if (child.exitCode === null && !child.signalCode) {
-      const exit = once(child, 'exit');
-      child.kill();
-      await exit;
-    }
+    await stop();
     fs.rmSync(home, { recursive: true, force: true });
   });
-  let base;
-  for await (const chunk of child.stdout.iterator({ destroyOnReturn: false })) {
-    base = String(chunk).match(/http:\/\/127\.0\.0\.1:\d+/)?.[0];
-    if (base) break;
+  async function start() {
+    const restart = child ? '1' : '';
+    base = '';
+    child = spawn(process.execPath, ['--input-type=module', '-e', mock], {
+      env: {
+        ...process.env, HOME: home, USERPROFILE: home, QSYY_PORT: '0', QSYY_HOST: '127.0.0.1',
+        QSYY_COOKIES_DB: path.join(home, 'empty'), QSYY_LOG_DIR: home, XDG_CACHE_HOME: path.join(home, '.cache'),
+        QSYY_HOME: home, QSYY_PLATFORM: platform, RESTART: restart,
+      },
+      stdio: ['ignore', 'pipe', 'inherit', 'ipc'],
+    });
+    for await (const chunk of child.stdout.iterator({ destroyOnReturn: false })) {
+      base = String(chunk).match(/http:\/\/127\.0\.0\.1:\d+/)?.[0];
+      if (base) break;
+    }
+    assert.ok(base);
   }
-  assert.ok(base);
+  await start();
   const request = async (route, payload) => {
     const response = await fetch(base + '/api/' + route, payload && { method: 'POST', body: JSON.stringify(payload) });
     assert.equal(response.status, 200);
     return response.json();
   };
   const qr = () => request('weblogin/qr');
+  const advance = async () => {
+    child.send('advance');
+    await once(child, 'message');
+  };
   const spec = token => request('weblogin/poll-spec?token=' + token);
   const send = (poll, sessionid, status = '3') => request('weblogin/poll-result', {
     token: poll.token, pollId: poll.pollId, httpStatus: 200, json: { data: { status } }, cookies: { sessionid },
@@ -86,6 +119,13 @@ for (const platform of ['linux', 'android']) test(platform + ' QR flows share th
       assert.equal((await response.json()).ok, false);
     }
   }
+  for (let i = 0; i < 2; i++) {
+    const limited = await fetch(base + '/api/weblogin/qr');
+    assert.equal(limited.status, 429);
+    assert.equal(limited.headers.get('retry-after'), '6');
+    assert.equal((await limited.json()).retryAfterMs, 6000);
+  }
+  await advance();
   const web = await qr();
   if (platform === 'android') {
     const url = new URL(web.url);
@@ -106,9 +146,27 @@ for (const platform of ['linux', 'android']) test(platform + ' QR flows share th
   const current = await spec((await qr()).token);
   assert.equal((await send(current, 'fixture')).status, 'error');
   assert.equal((await request('weblogin/status')).loggedIn, false);
-  child.send('advance');
-  await once(child, 'message');
+  await advance();
   assert.equal((await spec(current.token)).skip.status, 'success');
+  assert.equal((await request('weblogin/status')).loggedIn, true);
+  assert.equal((await request('me')).my_info.nickname, 'test');
+  assert.deepEqual((await request('playlists')).playlists, ['selected']);
+  const pollWeb = () => request('weblogin/poll?token=' + web.token);
+  assert.equal((await spec(current.token)).skip.status, 'success');
+  if (platform === 'linux') {
+    assert.equal((await pollWeb()).status, 'scanned');
+    await advance();
+    assert.equal((await pollWeb()).status, 'success');
+    assert.equal((await pollWeb()).status, 'success');
+    await request('weblogin/logout', {});
+    assert.equal((await spec(current.token)).skip.status, 'expired');
+    assert.equal((await pollWeb()).status, 'expired');
+    const fresh = await qr();
+    const poll = () => request('weblogin/poll?token=' + fresh.token);
+    assert.equal((await poll()).status, 'success');
+  }
+  await stop();
+  await start();
   assert.equal((await request('weblogin/status')).loggedIn, true);
   assert.equal((await request('me')).my_info.nickname, 'test');
   assert.deepEqual((await request('playlists')).playlists, ['selected']);
