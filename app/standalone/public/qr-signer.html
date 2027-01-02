@@ -72,7 +72,7 @@ window.qsyyPassportPoll = async function (opts) {
     timeout: 20000,
   });
   var json = parseJson(result.body);
-  if (!json && result.status !== 429 && result.status < 500 && opts.getUrl) {
+  if (!json && !result.retryAfter && result.status !== 429 && result.status < 500 && opts.getUrl) {
     result = await window.__qishuiRequest({
       method: 'GET',
       url: opts.getUrl,

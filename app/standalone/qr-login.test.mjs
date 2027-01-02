@@ -50,10 +50,14 @@ test('classifyQrPoll maps numeric passport statuses', () => {
   assert.equal(classifyQrPoll({ data: { status: 'confirmed' } }).status, 'confirmed');
 });
 
-test('classifyQrPoll treats error_code 7 as rate limit, not waiting', () => {
-  const limited = classifyQrPoll({ data: { error_code: 7, description: '访问太频繁' } });
-  assert.equal(limited.status, 'rate_limited');
-  assert.match(limited.message, /频繁|稍后再试/);
+test('HTTP throttling and passport refusal are distinguishable', () => {
+  const rejection = classifyQrPoll({ data: { error_code: 7 } });
+  assert.equal(rejection.status, 'rejected');
+  assert.match(rejection.message, /错误码 7/);
+  assert.doesNotMatch(rejection.message, /限流/);
+  const limit = classifyQrPoll({ data: { error_code: 7 } }, 429);
+  assert.equal(limit.status, 'rate_limited');
+  assert.match(limit.message, /429/);
 });
 
 test('classifyQrPoll prefers scanned/confirmed over a rate-limit code', () => {
@@ -110,7 +114,7 @@ test('followRedirects keeps cookies across hops', async () => {
 });
 
 test('nextQrPollView keeps the last real status when rate-limited', () => {
-  const limited = classifyQrPoll({ data: { error_code: 7 } });
+  const limited = classifyQrPoll(null, 429);
   const waiting = nextQrPollView(limited, { status: 'waiting', message: '等待扫码' });
   assert.equal(waiting.status, 'waiting');
   assert.equal(waiting.limited, true);
@@ -289,4 +293,31 @@ test('429 respects Retry-After without a second GET, including after restart', (
   assert.equal(reservePoll(restored, 30000), false);
   assert.equal(reservePoll(restored, 31001), true);
   assert.equal(restored.pollId, 2);
+});
+
+test('explicit verification pauses polling, including a top-level verification link', () => {
+  const payload = { verify_url: 'https://api.qishui.com/verify', data: { error_code: 2046 } };
+  const view = finishPoll({}, classifyQrPoll(payload), '', 5000);
+  assert.equal(view.paused, true);
+  assert.equal(view.verifyUrl, payload.verify_url);
+  assert.doesNotMatch(view.message, /自动重试/);
+  assert.equal(shouldCommitQrSession(view, { sessionid: 'fixture' }), false);
+});
+
+test('persistent refusal pauses with retry delay and resets on progress', () => {
+  const pending = {};
+  for (const seconds of [5, 10, 20, 40]) {
+    const now = pending.cooldownUntil || 5000;
+    assert.ok(reservePoll(pending, now));
+    const view = finishPoll(pending, classifyQrPoll({ error_code: 7 }), '', now);
+    assert.equal(view.retryAfterMs, seconds * 1000);
+    assert.equal(view.paused, seconds === 40);
+    assert.equal(reservePoll(pending, now + 1000), false);
+  }
+  const now = pending.cooldownUntil;
+  assert.ok(reservePoll(pending, now));
+  const next = finishPoll(pending, classifyQrPoll({ data: { status: 1 } }), '', now);
+  assert.equal(next.status, 'scanned');
+  assert.equal(next.paused, undefined);
+  assert.equal(pending.retries, 0);
 });

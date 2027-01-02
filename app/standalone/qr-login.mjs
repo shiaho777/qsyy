@@ -56,7 +56,7 @@ export function reservePoll(pending, now = Date.now()) {
 
 export function finishPoll(pending, classified, retryAfter, now = Date.now()) {
   const view = nextQrPollView(classified, pending.lastResult);
-  const slow = ['rate_limited', 'need_verify', 'error'].includes(classified.status);
+  const slow = ['rate_limited', 'rejected', 'need_verify', 'error'].includes(classified.status);
   pending.retries = slow ? Math.min((pending.retries || 0) + 1, 4) : 0;
   const backoff = slow ? QR_RATE_LIMIT_COOLDOWN_MS * 2 ** (pending.retries - 1) : 0;
   const wait = Math.max(backoff, retryDelay(retryAfter, now));
@@ -64,7 +64,8 @@ export function finishPoll(pending, classified, retryAfter, now = Date.now()) {
   pending.cooldownUntil = now + wait;
   if (wait) {
     view.retryAfterMs = wait;
-    view.message += '，' + Math.ceil(wait / 1000) + ' 秒后自动重试';
+    view.paused = pending.retries >= 4 || Boolean(view.verifyUrl);
+    if (!view.paused) view.message += '，' + Math.ceil(wait / 1000) + ' 秒后自动重试';
   }
   pending.lastResult = view;
   return view;
@@ -94,7 +95,7 @@ export function scanLoginComputerName(hostname) {
 }
 
 export function classifyQrPoll(payload, httpStatus = 200) {
-  if (httpStatus === 429) return { status: 'rate_limited', message: '登录查询被限流' };
+  if (httpStatus === 429) return { status: 'rate_limited', message: '登录查询被限流（HTTP 429）' };
   if (!payload || httpStatus === 0 || httpStatus >= 500) return { status: 'error', message: '暂时无法连接汽水登录服务' };
   const data = payload?.data && typeof payload.data === 'object' ? payload.data : (payload || {});
   const errorCode = Number(data.error_code ?? payload?.error_code);
@@ -110,7 +111,8 @@ export function classifyQrPoll(payload, httpStatus = 200) {
     return { status: 'expired', message: '二维码已过期,请重新生成' };
   }
   if (errorCode === 2046) {
-    const verifyUrl = officialVerifyUrl(data.verify_url || data.verifyUrl);
+    const verifyUrl = [data.verify_url, data.verifyUrl, payload.verify_url, payload.verifyUrl]
+      .map(officialVerifyUrl).find(Boolean);
     return {
       status: 'need_verify',
       message: verifyUrl ? '请打开汽水音乐验证页完成验证' : '汽水暂未返回登录结果（2046）。手机已确认的话，无需重复扫码',
@@ -118,7 +120,7 @@ export function classifyQrPoll(payload, httpStatus = 200) {
     };
   }
   if (errorCode === 7) {
-    return { status: 'rate_limited', message: '访问较频繁,稍后再试' };
+    return { status: 'rejected', message: '汽水未接受本次登录查询（错误码 7）' };
   }
   if (errorCode || httpStatus >= 400) return { status: 'error', message: '汽水登录请求未成功（' + (errorCode || httpStatus) + '）' };
   if (status === 'new' || status === '') {
@@ -129,8 +131,11 @@ export function classifyQrPoll(payload, httpStatus = 200) {
 
 export function nextQrPollView(classified, previous) {
   const scanned = previous?.status === 'scanned';
-  if (classified.status === 'rate_limited') {
-    return { status: scanned ? 'scanned' : 'waiting', message: '登录查询被限流', limited: true };
+  if (classified.status === 'rate_limited' || classified.status === 'rejected') {
+    return {
+      status: scanned ? 'scanned' : 'waiting', message: classified.message,
+      ...(classified.status === 'rate_limited' ? { limited: true } : {}),
+    };
   }
   if (classified.status === 'waiting' && scanned) return { status: 'scanned', message: '正在等待汽水返回登录结果' };
   return { status: classified.status, message: classified.message, ...(classified.verifyUrl ? { verifyUrl: classified.verifyUrl } : {}) };
